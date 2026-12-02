@@ -2,8 +2,6 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '../services/supabase';
 import { LogoK21 } from './LogoK21';
 import { updateSEO, resetSEO } from '../utils/seo';
-import { Download } from 'lucide-react';
-import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION, APK_SIZE_LABEL } from '../utils/apkDownload';
 import splashBg from '../../Public/splash.webp';
 
 export function AuthScreen() {
@@ -309,29 +307,6 @@ export function AuthScreen() {
             )}
           </form>
         </div>
-
-        <a
-          href={APK_DOWNLOAD_URL}
-          download={APK_FILENAME}
-          className="mt-4 w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-emerald-950/50 hover:bg-emerald-900/50 border border-emerald-400/35 hover:border-emerald-300/60 transition-all backdrop-blur-md group"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0">
-              <Download className="w-4 h-4 text-emerald-300 group-hover:translate-y-0.5 transition-transform" aria-hidden="true" />
-            </div>
-            <div className="text-left min-w-0">
-              <div className="text-xs sm:text-sm font-bold text-emerald-100 truncate">
-                Descargar App Oficial Android
-              </div>
-              <div className="text-[10px] sm:text-xs text-emerald-300/80">
-                APK {APK_VERSION} · {APK_SIZE_LABEL} · Instalación directa
-              </div>
-            </div>
-          </div>
-          <span className="text-[11px] font-black uppercase tracking-wider text-emerald-300 shrink-0">
-            APK
-          </span>
-        </a>
       </div>
 
       {/* Terms Modal */}
@@ -443,7 +418,6 @@ export function AuthScreen() {
               <a href="/privacy" className="text-[10px] sm:text-xs text-gray-400 hover:text-casino-gold transition-all uppercase tracking-widest font-bold">Privacidad</a>
               <a href="/cookies" className="text-[10px] sm:text-xs text-gray-400 hover:text-casino-gold transition-all uppercase tracking-widest font-bold">Cookies</a>
               <a href="/como-jugar" className="text-[10px] sm:text-xs text-gray-400 hover:text-casino-gold transition-all uppercase tracking-widest font-bold">Cómo Jugar</a>
-              <a href={APK_DOWNLOAD_URL} download={APK_FILENAME} className="text-[10px] sm:text-xs text-emerald-300 hover:text-emerald-200 transition-all uppercase tracking-widest font-bold">Descargar APK</a>
             </div>
 
             <div className="max-w-[250px]">
