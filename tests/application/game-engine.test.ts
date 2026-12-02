@@ -403,4 +403,88 @@ describe('GameEngine - rounds and victory', () => {
     expect(state.players[0].hand.length).toBe(4);
     expect(state.board.cards.length).toBe(4);
   });
+
+  it('should resolve getTimeoutAction rapidly on a 35-card board with own pending formation', () => {
+    const result = engine.startNewGame('1v1', ['P1', 'P2']);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+
+    const suits = ['spades', 'hearts', 'diamonds', 'clubs'] as const;
+    const ranks = ['A', '2', '3', '4', '6', '7', '8', '9', 'J'] as const;
+    const largeBoardCards = [];
+    for (const suit of suits) {
+      for (const rank of ranks) {
+        if (largeBoardCards.length < 35) {
+          largeBoardCards.push(createCard(suit, rank));
+        }
+      }
+    }
+
+    const p1 = result.value.players[0];
+    const largeState: GameState = {
+      ...result.value,
+      currentTurnPlayerIndex: 0,
+      players: [
+        { ...p1, hand: [createCard('hearts', '10'), createCard('clubs', '7')] },
+        result.value.players[1]
+      ],
+      board: {
+        cards: largeBoardCards,
+        formations: [
+          {
+            id: 'f-timeout-10',
+            cards: [createCard('diamonds', '5'), createCard('hearts', '5')],
+            value: 10,
+            createdBy: p1.id,
+            createdAt: 10
+          }
+        ],
+        cantedCards: []
+      }
+    };
+
+    const t0 = performance.now();
+    const timeoutAction = engine.getTimeoutAction(largeState, p1.id);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(100);
+    expect(timeoutAction.type).toBe('llevar');
+    if (timeoutAction.type === 'llevar') {
+      expect(timeoutAction.cardId).toBe('10-hearts');
+      expect(timeoutAction.formationIds).toContain('f-timeout-10');
+    }
+
+    const playResult = engine.playCard(largeState, timeoutAction);
+    expect(playResult.success).toBe(true);
+  });
+
+  it('should take own pending canted Ace on timeout when holding an Ace', () => {
+    const result = engine.startNewGame('1v1', ['P1', 'P2']);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+
+    const p1 = result.value.players[0];
+    const cantedAce = createCard('spades', 'A');
+    const cantedState: GameState = {
+      ...result.value,
+      currentTurnPlayerIndex: 0,
+      players: [
+        { ...p1, hand: [createCard('hearts', 'A'), createCard('clubs', '4')] },
+        result.value.players[1]
+      ],
+      board: {
+        cards: [createCard('diamonds', '8')],
+        formations: [],
+        cantedCards: [{ card: cantedAce, cantedBy: p1.id, protectedUntilTurn: 5 }]
+      }
+    };
+
+    const timeoutAction = engine.getTimeoutAction(cantedState, p1.id);
+    expect(timeoutAction.type).toBe('llevar');
+    if (timeoutAction.type === 'llevar') {
+      expect(timeoutAction.cardId).toBe('A-hearts');
+      expect(timeoutAction.boardCardIds).toContain('A-spades');
+    }
+    expect(engine.playCard(cantedState, timeoutAction).success).toBe(true);
+  });
 });

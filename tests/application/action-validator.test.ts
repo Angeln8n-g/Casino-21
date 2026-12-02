@@ -1,4 +1,4 @@
-import { DefaultActionValidator, LlevarAction, FormarAction, FormarParAction, CantarAction, ColocarAction } from '../../src/application/action-validator';
+import { DefaultActionValidator, LlevarAction, FormarAction, FormarParAction, CantarAction, ColocarAction, canPartitionIntoSum } from '../../src/application/action-validator';
 import { GameState } from '../../src/domain/game-state';
 import { createCard } from '../../src/domain/card';
 import { ErrorCode } from '../../src/domain/types';
@@ -376,6 +376,22 @@ describe('ActionValidator', () => {
     it('should return empty array if not player turn', () => {
       const actions = validator.getValidActions(baseState, 'p2');
       expect(actions.length).toBe(0);
+    });
+  });
+
+  describe('canPartitionIntoSum performance & correctness', () => {
+    it('should handle large valid partitions quickly', () => {
+      const values = [10, 9, 1, 8, 2, 7, 3, 6, 4, 5, 5, 10, 7, 3, 6, 4];
+      const t0 = performance.now();
+      expect(canPartitionIntoSum(values, 10)).toBe(true);
+      expect(performance.now() - t0).toBeLessThan(100);
+    });
+
+    it('should reject pathological unsatisfiable large arrays without hanging', () => {
+      const values = Array(28).fill(3); // sum = 84 = 6 * 14, impossible to partition into 14s
+      const t0 = performance.now();
+      expect(canPartitionIntoSum(values, 14)).toBe(false);
+      expect(performance.now() - t0).toBeLessThan(100);
     });
   });
 });

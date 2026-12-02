@@ -656,20 +656,46 @@ export class DefaultGameEngine implements GameEngine {
       throw new Error('Cannot get timeout action for empty hand');
     }
 
-    // Priority 1: Take own formation
+    // Priority 1A: Take own pending formation directly in O(H * F) without scanning all board subsets
     const myFormations = state.board.formations.filter(f => f.createdBy === playerId);
     if (myFormations.length > 0) {
-      const validActions = this.getValidActions(state, playerId);
-      // 'llevar' is the action type in the client for taking cards
-      const llevarActions = validActions.filter(a => a.type === 'llevar') as import('./action-validator').LlevarAction[];
-      
-      // Find a llevar action that takes at least one of my formations
-      const takeMyFormationAction = llevarActions.find(a => 
-        a.formationIds.some(fid => myFormations.some(mf => mf.id === fid))
-      );
+      for (const formation of myFormations) {
+        const matchingCard = player.hand.find(
+          c => c.value === formation.value || (c.rank === 'A' && (formation.value === 1 || formation.value === 14))
+        );
+        if (matchingCard) {
+          const sameValueFormations = state.board.formations
+            .filter(f => f.value === formation.value)
+            .map(f => f.id);
+          const candidate: Action = {
+            type: 'llevar',
+            playerId,
+            cardId: matchingCard.id,
+            boardCardIds: [],
+            formationIds: sameValueFormations,
+          };
+          if (this.validator.validate(state, candidate).isValid) {
+            return candidate;
+          }
+        }
+      }
+    }
 
-      if (takeMyFormationAction) {
-        return takeMyFormationAction;
+    // Priority 1B: Take own pending canted Ace if player has an Ace in hand
+    const myCanted = state.board.cantedCards.filter(cc => cc.cantedBy === playerId);
+    if (myCanted.length > 0) {
+      const aceInHand = player.hand.find(c => c.rank === 'A');
+      if (aceInHand) {
+        const candidate: Action = {
+          type: 'llevar',
+          playerId,
+          cardId: aceInHand.id,
+          boardCardIds: myCanted.map(cc => cc.card.id),
+          formationIds: [],
+        };
+        if (this.validator.validate(state, candidate).isValid) {
+          return candidate;
+        }
       }
     }
 

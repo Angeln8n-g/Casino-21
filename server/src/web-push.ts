@@ -129,8 +129,13 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
         sent += 1;
       } catch (err: any) {
         failed += 1;
-        // Si el endpoint ha expirado o ya no es válido, eliminar de la base de datos
-        if (err.statusCode === 410 || err.statusCode === 404) {
+        // Si el endpoint ha expirado, ya no es válido o las claves VAPID no coinciden, eliminar de la BD
+        if (
+          err.statusCode === 410 ||
+          err.statusCode === 404 ||
+          err.statusCode === 401 ||
+          err.statusCode === 403
+        ) {
           cleaned += 1;
           console.log(`Suscripción de push expirada o inválida (${err.statusCode}). Eliminando de la BD.`);
           const { error: deleteError } = await supabase

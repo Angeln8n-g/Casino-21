@@ -59,28 +59,53 @@ export interface ActionValidator {
   getValidActions(state: GameState, playerId: string): Action[];
 }
 
-export function canPartitionIntoSum(numbers: number[], target: number): boolean {
+export function canPartitionIntoSum(numbers: number[], target: number, maxSteps = 50_000): boolean {
   if (numbers.length === 0) return true;
-  const sum = numbers.reduce((a, b) => a + b, 0);
+  if (target <= 0) return false;
+
+  const sorted = [...numbers].sort((a, b) => b - a);
+  if (sorted[0] > target || sorted[sorted.length - 1] <= 0) return false;
+
+  const sum = sorted.reduce((a, b) => a + b, 0);
   if (sum % target !== 0) return false;
-  
-  const used = new Array(numbers.length).fill(false);
-  
+
+  const totalGroups = sum / target;
+  const used = new Array(sorted.length).fill(false);
+  let steps = 0;
+
   const backtrack = (startIndex: number, currentSum: number, groupsFormed: number): boolean => {
-    if (groupsFormed === sum / target) return true;
+    if (++steps > maxSteps) return false;
+    if (groupsFormed === totalGroups) return true;
+
     if (currentSum === target) {
       return backtrack(0, 0, groupsFormed + 1);
     }
-    for (let i = startIndex; i < numbers.length; i++) {
-      if (!used[i] && currentSum + numbers[i] <= target) {
-        used[i] = true;
-        if (backtrack(i + 1, currentSum + numbers[i], groupsFormed)) return true;
-        used[i] = false;
-      }
+
+    // Fijar el primer elemento libre al iniciar un nuevo grupo elimina g! permutaciones redundantes
+    if (currentSum === 0) {
+      const firstUnused = used.indexOf(false);
+      if (firstUnused === -1) return false;
+      used[firstUnused] = true;
+      const ok = backtrack(firstUnused + 1, sorted[firstUnused], groupsFormed);
+      used[firstUnused] = false;
+      return ok;
+    }
+
+    for (let i = startIndex; i < sorted.length; i++) {
+      if (used[i]) continue;
+      if (currentSum + sorted[i] > target) continue;
+      // Poda de duplicados en el mismo nivel
+      if (i > startIndex && sorted[i] === sorted[i - 1] && !used[i - 1]) continue;
+
+      used[i] = true;
+      if (backtrack(i + 1, currentSum + sorted[i], groupsFormed)) return true;
+      used[i] = false;
+
+      if (steps > maxSteps) return false;
     }
     return false;
   };
-  
+
   return backtrack(0, 0, 0);
 }
 
@@ -93,34 +118,174 @@ export function getAllPossibleValues(cards: ReadonlyArray<{ rank: string; value:
     for (const val of possibleValues) {
       for (const combo of combinations) {
         newCombinations.push([...combo, val]);
+        if (newCombinations.length >= 64) break;
       }
+      if (newCombinations.length >= 64) break;
     }
     combinations = newCombinations;
   }
   return combinations;
 }
 
-export function getValidSubsets(cards: ReadonlyArray<{ id: string; value: number; rank: string }>, targetValue: number): string[][] {
-  const validSubsets: string[][] = [];
-  
-  const generate = (index: number, currentSubset: Array<{id: string; value: number; rank: string}>) => {
-    if (index === cards.length) {
-      if (currentSubset.length > 0) {
-        const possibleBoardValues = getAllPossibleValues(currentSubset);
-        if (possibleBoardValues.some(vals => canPartitionIntoSum(vals, targetValue))) {
-          validSubsets.push(currentSubset.map(c => c.id));
+interface ElementaryGroup {
+  mask: bigint;
+  ids: string[];
+  size: number;
+}
+
+/**
+ * Encuentra subconjuntos válidos de cartas en mesa que se pueden particionar en grupos
+ * que sumen `targetValue`. Construye primero grupos elementales con poda estricta
+ * y luego combina grupos disjuntos con presupuesto acotado (O(ms) incluso con 35+ cartas).
+ */
+export function getValidSubsets(
+  cards: ReadonlyArray<{ id: string; value: number; rank: string }>,
+  targetValue: number,
+  maxSubsets = 64,
+  allowMultiGroup = true
+): string[][] {
+  if (cards.length === 0 || targetValue <= 0) return [];
+
+  // 1. Filtrar solo cartas que puedan aportar un valor <= targetValue
+  const eligible: Array<{ id: string; values: number[]; minVal: number; bit: bigint }> = [];
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    const possibleVals = (c.rank === 'A' ? [1, 14] : [c.value]).filter((v) => v <= targetValue);
+    if (possibleVals.length > 0) {
+      eligible.push({
+        id: c.id,
+        values: possibleVals,
+        minVal: possibleVals[0],
+        bit: 1n << BigInt(eligible.length),
+      });
+    }
+  }
+
+  if (eligible.length === 0) return [];
+
+  // Ordenar por valor máximo descendente para podar más rápido y priorizar cartas altas
+  eligible.sort((a, b) => b.values[b.values.length - 1] - a.values[a.values.length - 1]);
+  // Reasignar bits tras ordenar
+  for (let i = 0; i < eligible.length; i++) {
+    eligible[i].bit = 1n << BigInt(i);
+  }
+
+  // 2. Encontrar grupos elementales (1..maxGroupSize cartas que suman exactamente targetValue)
+  // usando profundización iterativa por tamaño para priorizar coincidencias directas y sumas limpias
+  const MAX_ELEMENTARY_GROUPS = 64;
+  const MAX_GROUP_STEPS = 4_000;
+  const elementaryGroups: ElementaryGroup[] = [];
+  const seenGroupMasks = new Set<bigint>();
+  let groupSteps = 0;
+
+  const maxGroupSize = Math.min(eligible.length, targetValue <= 14 ? 5 : 4);
+  for (let targetLen = 1; targetLen <= maxGroupSize; targetLen++) {
+    if (elementaryGroups.length >= MAX_ELEMENTARY_GROUPS || groupSteps >= MAX_GROUP_STEPS) break;
+
+    const currentIds: string[] = [];
+    const findGroupsOfLen = (startIdx: number, remainingLen: number, currentSum: number, mask: bigint) => {
+      if (elementaryGroups.length >= MAX_ELEMENTARY_GROUPS || ++groupSteps > MAX_GROUP_STEPS) return;
+
+      if (remainingLen === 0) {
+        if (currentSum === targetValue && !seenGroupMasks.has(mask)) {
+          seenGroupMasks.add(mask);
+          elementaryGroups.push({
+            mask,
+            ids: [...currentIds],
+            size: currentIds.length,
+          });
+        }
+        return;
+      }
+
+      const remainingNeeded = targetValue - currentSum;
+      // Cota inferior rápida: cada carta aporta al menos 1
+      if (remainingNeeded < remainingLen) return;
+
+      for (let i = startIdx; i <= eligible.length - remainingLen; i++) {
+        const item = eligible[i];
+        if (item.minVal > remainingNeeded) continue;
+
+        for (const val of item.values) {
+          if (currentSum + val > targetValue) continue;
+          // Si queda 1 carta por elegir, el valor debe cuadrar exactamente
+          if (remainingLen === 1 && currentSum + val !== targetValue) continue;
+
+          currentIds.push(item.id);
+          findGroupsOfLen(i + 1, remainingLen - 1, currentSum + val, mask | item.bit);
+          currentIds.pop();
+
+          if (elementaryGroups.length >= MAX_ELEMENTARY_GROUPS || groupSteps > MAX_GROUP_STEPS) return;
         }
       }
-      return;
-    }
-    
-    // Include card
-    generate(index + 1, [...currentSubset, cards[index]]);
-    // Exclude card
-    generate(index + 1, currentSubset);
+    };
+
+    findGroupsOfLen(0, targetLen, 0, 0n);
+  }
+
+  if (elementaryGroups.length === 0) return [];
+
+  if (!allowMultiGroup) {
+    return elementaryGroups.slice(0, maxSubsets).map(g => [...g.ids]);
+  }
+
+  // 3. Combinar grupos elementales disjuntos (priorizando capturas múltiples / virados)
+  const validSubsets: string[][] = [];
+  const seenSubsetMasks = new Set<bigint>();
+
+  const addSubset = (mask: bigint, ids: string[]) => {
+    if (mask === 0n || seenSubsetMasks.has(mask) || validSubsets.length >= maxSubsets) return;
+    seenSubsetMasks.add(mask);
+    validSubsets.push(ids);
   };
-  
-  generate(0, []);
+
+  // 3a. Capturas maximales greedy (garantizan hallar capturas grandes y virados en mesas llenas)
+  const tryGreedyUnion = (orderedGroups: ElementaryGroup[]) => {
+    let mask = 0n;
+    const ids: string[] = [];
+    for (const g of orderedGroups) {
+      if ((mask & g.mask) === 0n) {
+        mask |= g.mask;
+        ids.push(...g.ids);
+      }
+    }
+    addSubset(mask, ids);
+  };
+
+  tryGreedyUnion(elementaryGroups);
+  tryGreedyUnion([...elementaryGroups].sort((a, b) => b.size - a.size));
+  for (let start = 0; start < Math.min(elementaryGroups.length, 8); start++) {
+    const rotated = [...elementaryGroups.slice(start), ...elementaryGroups.slice(0, start)];
+    tryGreedyUnion(rotated);
+  }
+
+  // 3b. Cada grupo elemental individual
+  for (const g of elementaryGroups) {
+    if (validSubsets.length >= maxSubsets) break;
+    addSubset(g.mask, [...g.ids]);
+  }
+
+  // 3c. Combinaciones acotadas de 2+ grupos disjuntos
+  let combineSteps = 0;
+  const MAX_COMBINE_STEPS = 2_000;
+  const combineDisjoint = (startIdx: number, usedMask: bigint, accIds: string[]) => {
+    if (validSubsets.length >= maxSubsets || ++combineSteps > MAX_COMBINE_STEPS) return;
+
+    for (let i = startIdx; i < elementaryGroups.length; i++) {
+      const g = elementaryGroups[i];
+      if ((usedMask & g.mask) !== 0n) continue;
+
+      const nextMask = usedMask | g.mask;
+      const nextIds = [...accIds, ...g.ids];
+      addSubset(nextMask, nextIds);
+      combineDisjoint(i + 1, nextMask, nextIds);
+
+      if (validSubsets.length >= maxSubsets || combineSteps > MAX_COMBINE_STEPS) return;
+    }
+  };
+
+  combineDisjoint(0, 0n, []);
+
   return validSubsets;
 }
 
@@ -559,10 +724,14 @@ export class DefaultActionValidator implements ActionValidator {
       }
     }
 
-    // Formar (Subsets of board cards + hand card → formation)
+    // Formar (Subsets of board cards + hand card → formation, podado por suma objetivo)
+    const availableCardsForFormar = state.board.cards.filter(c =>
+      !state.board.cantedCards.some(cc => cc.card.id === c.id && cc.playerId !== playerId)
+    );
+
     for (const card of player.hand) {
       const possibleHandVals = card.rank === 'A' ? [1, 14] : [card.value];
-      
+
       const potentialTargets = new Set<number>();
       for (const c of player.hand) {
         if (c.id !== card.id) {
@@ -575,63 +744,38 @@ export class DefaultActionValidator implements ActionValidator {
         }
       }
 
-      if (potentialTargets.size === 0) continue;
+      if (potentialTargets.size === 0 || availableCardsForFormar.length === 0) continue;
 
-      const generateAllSubsets = (cards: import('../domain/card').Card[]) => {
-         const subsets: import('../domain/card').Card[][] = [];
-         // Prevent excessive combinations if board is too large, but usually fine
-         const maxCombinations = 4096;
-         let count = 0;
-         const gen = (index: number, current: import('../domain/card').Card[]) => {
-           if (count > maxCombinations) return;
-           if (index === cards.length) {
-             if (current.length > 0) {
-               subsets.push([...current]);
-               count++;
-             }
-             return;
-           }
-           gen(index + 1, [...current, cards[index]]);
-           gen(index + 1, current);
-         };
-         gen(0, []);
-         return subsets;
-      };
+      const seenFormarKeys = new Set<string>();
+      const MAX_FORMAR_PER_CARD = 24;
+      let formarCount = 0;
 
-      // Exclude cards protected by opponent's canted card
-      const availableCards = state.board.cards.filter(c => 
-        !state.board.cantedCards.some(cc => cc.card.id === c.id && cc.playerId !== playerId)
-      );
-      
-      const allSubsets = generateAllSubsets(availableCards);
+      for (const hv of possibleHandVals) {
+        for (const target of potentialTargets) {
+          if (target > 14 || hv >= target) continue;
+          const remainder = target - hv;
+          const subsetIdsList = getValidSubsets(availableCardsForFormar, remainder, 12, false);
 
-      for (const subset of allSubsets) {
-        let validTargetFound = false;
-        const possibleBoardValues = getAllPossibleValues(subset as any);
-        
-        for (const hv of possibleHandVals) {
-          for (const bv of possibleBoardValues) {
-            const valuesToPartition = [hv, ...bv];
-            for (const target of potentialTargets) {
-               if (target > 14) continue;
-               if (canPartitionIntoSum(valuesToPartition, target)) {
-                 validTargetFound = true;
-                 break;
-               }
+          for (const subsetIds of subsetIdsList) {
+            if (formarCount >= MAX_FORMAR_PER_CARD) break;
+            const key = subsetIds.slice().sort().join(',');
+            if (seenFormarKeys.has(key)) continue;
+            seenFormarKeys.add(key);
+
+            const candidate: FormarAction = {
+              type: 'formar',
+              playerId,
+              cardId: card.id,
+              boardCardIds: subsetIds,
+            };
+            if (this.validateFormar(state, candidate).isValid) {
+              validActions.push(candidate);
+              formarCount++;
             }
-            if (validTargetFound) break;
           }
-          if (validTargetFound) break;
+          if (formarCount >= MAX_FORMAR_PER_CARD) break;
         }
-
-        if (validTargetFound) {
-          validActions.push({
-            type: 'formar',
-            playerId,
-            cardId: card.id,
-            boardCardIds: subset.map(c => c.id)
-          });
-        }
+        if (formarCount >= MAX_FORMAR_PER_CARD) break;
       }
     }
 
@@ -639,21 +783,31 @@ export class DefaultActionValidator implements ActionValidator {
     for (const card of player.hand) {
       for (const formation of state.board.formations) {
         if (card.value === formation.value || (card.rank === 'A' && formation.value === 14)) {
-          validActions.push({
-            type: 'formarPar',
-            playerId,
-            cardId: card.id,
-            formationId: formation.id
-          });
+          const hasTakeCard = player.hand.some(
+            c => c.id !== card.id && (c.value === formation.value || (c.rank === 'A' && formation.value === 14))
+          );
+          if (hasTakeCard) {
+            validActions.push({
+              type: 'formarPar',
+              playerId,
+              cardId: card.id,
+              formationId: formation.id
+            });
+          }
         }
       }
     }
 
-    // Formar Par (with loose cards)
+    // Formar Par (with loose cards — solo si el jugador tiene otra carta para llevarlo luego)
     for (const card of player.hand) {
       const targetValues = card.rank === 'A' ? [1, 14] : [card.value];
       for (const tv of targetValues) {
-        const validSubsets = getValidSubsets(state.board.cards, tv);
+        const hasTakeCard = player.hand.some(
+          c => c.id !== card.id && (c.value === tv || (c.rank === 'A' && tv === 14))
+        );
+        if (!hasTakeCard) continue;
+
+        const validSubsets = getValidSubsets(state.board.cards, tv, 16);
         for (const subset of validSubsets) {
           validActions.push({
             type: 'formarPar',

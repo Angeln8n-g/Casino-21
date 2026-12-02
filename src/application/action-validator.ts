@@ -54,33 +54,57 @@ export interface ActionValidator {
   getValidActions(state: GameState, playerId: string): Action[];
 }
 
-export function canPartitionIntoSum(numbers: number[], target: number): boolean {
+export function canPartitionIntoSum(numbers: number[], target: number, maxSteps = 50_000): boolean {
   if (numbers.length === 0) return true;
-  const sum = numbers.reduce((a, b) => a + b, 0);
+  if (target <= 0) return false;
+
+  const sorted = [...numbers].sort((a, b) => b - a);
+  if (sorted[0] > target || sorted[sorted.length - 1] <= 0) return false;
+
+  const sum = sorted.reduce((a, b) => a + b, 0);
   if (sum % target !== 0) return false;
-  
-  const used = new Array(numbers.length).fill(false);
-  
+
+  const totalGroups = sum / target;
+  const used = new Array(sorted.length).fill(false);
+  let steps = 0;
+
   const backtrack = (startIndex: number, currentSum: number, groupsFormed: number): boolean => {
-    if (groupsFormed === sum / target) return true;
+    if (++steps > maxSteps) return false;
+    if (groupsFormed === totalGroups) return true;
+
     if (currentSum === target) {
       return backtrack(0, 0, groupsFormed + 1);
     }
-    for (let i = startIndex; i < numbers.length; i++) {
-      if (!used[i] && currentSum + numbers[i] <= target) {
-        used[i] = true;
-        if (backtrack(i + 1, currentSum + numbers[i], groupsFormed)) return true;
-        used[i] = false;
-      }
+
+    if (currentSum === 0) {
+      const firstUnused = used.indexOf(false);
+      if (firstUnused === -1) return false;
+      used[firstUnused] = true;
+      const ok = backtrack(firstUnused + 1, sorted[firstUnused], groupsFormed);
+      used[firstUnused] = false;
+      return ok;
+    }
+
+    for (let i = startIndex; i < sorted.length; i++) {
+      if (used[i]) continue;
+      if (currentSum + sorted[i] > target) continue;
+      if (i > startIndex && sorted[i] === sorted[i - 1] && !used[i - 1]) continue;
+
+      used[i] = true;
+      if (backtrack(i + 1, currentSum + sorted[i], groupsFormed)) return true;
+      used[i] = false;
+
+      if (steps > maxSteps) return false;
     }
     return false;
   };
-  
+
   return backtrack(0, 0, 0);
 }
 
 export function getAllPossibleValues(cards: ReadonlyArray<{ rank: string; value: number }>): number[][] {
   if (cards.length === 0) return [[]];
+  const MAX_COMBINATIONS = 64;
   let combinations: number[][] = [[]];
   for (const card of cards) {
     const newCombinations: number[][] = [];
@@ -88,7 +112,9 @@ export function getAllPossibleValues(cards: ReadonlyArray<{ rank: string; value:
     for (const val of possibleValues) {
       for (const combo of combinations) {
         newCombinations.push([...combo, val]);
+        if (newCombinations.length >= MAX_COMBINATIONS) break;
       }
+      if (newCombinations.length >= MAX_COMBINATIONS) break;
     }
     combinations = newCombinations;
   }
