@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, Pressable, ActivityIndicator, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Trophy, Swords, Calendar, CheckCircle2, ChevronRight, Zap } from 'lucide-react-native';
+import { Trophy, Swords, Calendar, CheckCircle2, ChevronRight, Zap, BellRing } from 'lucide-react-native';
 import { supabase } from '../../services/supabase';
 import { useAuth } from '../../hooks/useAuth';
 import { socketService } from '../../services/socket';
-import { checkInTournamentEvent } from '../../services/tournamentApi';
+import {
+  checkInTournamentEvent,
+  formatInviteDeliveryMessage,
+  inviteTournamentOpponentApi,
+} from '../../services/tournamentApi';
+import { appEvents } from '../../utils/events';
 import {
   CASH_PRIZES_ENABLED,
   getRoundDisplayName,
@@ -20,6 +25,10 @@ interface ReadyMatchInfo {
   roundNumber: number;
   maxParticipants: number;
   gameRoomId: string;
+  opponentId: string;
+  opponentName: string;
+  waitingPlayerId?: string | null;
+  waitingSince?: string | null;
 }
 
 interface FeaturedEventRow {
@@ -52,6 +61,9 @@ export function TournamentLobbyBannerView() {
   const [featuredEvent, setFeaturedEvent] = useState<FeaturedEventRow | null>(null);
   const [enrolledMap, setEnrolledMap] = useState<Record<string, { checked_in: boolean }>>({});
   const [checkingIn, setCheckingIn] = useState(false);
+  const [notifyingRival, setNotifyingRival] = useState(false);
+  const [notifyCooldownEnd, setNotifyCooldownEnd] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const loadBannerState = useCallback(async () => {
     try {
@@ -84,7 +96,7 @@ export function TournamentLobbyBannerView() {
         if (liveEventIds.length > 0) {
           const { data: myMatches } = await supabase
             .from('tournament_matches')
-            .select('id, event_id, round_number, series_game, status, winner_id, player1_id, player2_id, game_room_id')
+            .select('id, event_id, round_number, series_game, status, winner_id, player1_id, player2_id, game_room_id, waiting_player_id, waiting_since')
             .in('event_id', liveEventIds)
             .is('winner_id', null)
             .in('status', ['pending', 'ready', 'playing'])
@@ -98,6 +110,16 @@ export function TournamentLobbyBannerView() {
 
           if (playable) {
             const ev = validEvents.find((e) => e.id === playable.event_id);
+            const oppId = playable.player1_id === user.id ? playable.player2_id : playable.player1_id;
+            let oppName = 'Tu rival';
+            if (oppId) {
+              const { data: oppProf } = await supabase
+                .from('profiles')
+                .select('username')
+                .eq('id', oppId)
+                .maybeSingle();
+              if (oppProf?.username) oppName = oppProf.username;
+            }
             setReadyMatch({
               matchId: playable.id,
               eventId: playable.event_id,
@@ -105,6 +127,10 @@ export function TournamentLobbyBannerView() {
               roundNumber: playable.round_number,
               maxParticipants: ev?.max_participants || 8,
               gameRoomId: playable.game_room_id,
+              opponentId: oppId,
+              opponentName: oppName,
+              waitingPlayerId: playable.waiting_player_id,
+              waitingSince: playable.waiting_since,
             });
           } else {
             setReadyMatch(null);
@@ -160,7 +186,18 @@ export function TournamentLobbyBannerView() {
 
   useEffect(() => {
     loadBannerState();
+    const onRefresh = () => loadBannerState();
+    appEvents.on('tournament_refresh', onRefresh);
+    return () => {
+      appEvents.off('tournament_refresh', onRefresh);
+    };
   }, [loadBannerState]);
+
+  useEffect(() => {
+    if (notifyCooldownEnd <= Date.now()) return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [notifyCooldownEnd]);
 
   const handleEnterMatch = async (gameRoomId: string) => {
     try {
@@ -168,10 +205,37 @@ export function TournamentLobbyBannerView() {
       socket.emit('join_room', {
         roomId: gameRoomId,
         playerName: profile?.username || 'Jugador',
+        isTournament: true,
+        isSpectator: false,
       });
-      router.push('/game');
+      router.push({ pathname: '/game', params: { roomId: gameRoomId, isTournament: 'true' } });
     } catch (err) {
       Alert.alert('Error', 'No se pudo conectar a la sala del partido de torneo.');
+    }
+  };
+
+  const handleNotifyRival = async () => {
+    if (!readyMatch || notifyingRival || notifyCooldownEnd > Date.now()) return;
+    setNotifyingRival(true);
+    try {
+      const res = await inviteTournamentOpponentApi({
+        matchId: readyMatch.matchId,
+        opponentId: readyMatch.opponentId,
+        roomId: readyMatch.gameRoomId,
+        eventTitle: readyMatch.eventTitle,
+        senderName: profile?.username,
+      });
+      if (res.success) {
+        setNotifyCooldownEnd(Date.now() + (res.retryAfterSeconds ?? 60) * 1000);
+        Alert.alert('🔔 Aviso enviado', formatInviteDeliveryMessage(res));
+      } else {
+        if (res.retryAfterSeconds && res.retryAfterSeconds > 0) {
+          setNotifyCooldownEnd(Date.now() + res.retryAfterSeconds * 1000);
+        }
+        Alert.alert('No se pudo avisar', res.error || 'No se pudo contactar al rival.');
+      }
+    } finally {
+      setNotifyingRival(false);
     }
   };
 
@@ -194,18 +258,23 @@ export function TournamentLobbyBannerView() {
 
   // 1. PRIORIDAD MÁXIMA: PARTIDO ACTIVO LISTO PARA JUGAR
   if (readyMatch) {
+    const isRivalWaiting = Boolean(readyMatch.waitingSince && readyMatch.waitingPlayerId === readyMatch.opponentId);
+    const cooldownSec = Math.max(0, Math.ceil((notifyCooldownEnd - nowMs) / 1000));
+
     return (
-      <View className="bg-gradient-to-r from-red-950/90 to-amber-950/90 rounded-3xl p-5 mb-5 border-2 border-red-500/80 shadow-lg">
+      <View className="bg-slate-900 rounded-3xl p-5 mb-5 border-2 border-emerald-500/70 shadow-lg">
         <View className="flex-row items-center justify-between mb-2">
-          <View className="flex-row items-center">
-            <View className="bg-red-500/20 p-2 rounded-xl mr-2.5 border border-red-500/40">
-              <Swords color="#ef4444" size={20} />
+          <View className="flex-row items-center flex-1 mr-2">
+            <View className="bg-emerald-500/20 p-2 rounded-xl mr-2.5 border border-emerald-500/40">
+              <Swords color="#34d399" size={20} />
             </View>
-            <View>
-              <Text className="text-red-400 font-black text-xs uppercase tracking-widest">
-                ¡PARTIDO DE TORNEO LISTO!
+            <View className="flex-1">
+              <Text className="text-emerald-400 font-black text-xs uppercase tracking-widest">
+                {isRivalWaiting ? '¡TU RIVAL TE ESPERA!' : '¡PARTIDO DE TORNEO LISTO!'}
               </Text>
-              <Text className="text-white font-bold text-base">{readyMatch.eventTitle}</Text>
+              <Text className="text-white font-bold text-base" numberOfLines={1}>
+                {readyMatch.eventTitle}
+              </Text>
             </View>
           </View>
           <View className="bg-red-500 px-2 py-0.5 rounded-full">
@@ -214,19 +283,45 @@ export function TournamentLobbyBannerView() {
         </View>
 
         <Text className="text-slate-300 text-xs mb-3">
-          Ronda: {getRoundDisplayName(readyMatch.roundNumber, readyMatch.maxParticipants)} • Sala:{' '}
-          <Text className="font-mono font-bold text-amber-300">{readyMatch.gameRoomId}</Text>
+          {getRoundDisplayName(readyMatch.roundNumber)} • vs{' '}
+          <Text className="font-bold text-amber-300">{readyMatch.opponentName}</Text> • Sala:{' '}
+          <Text className="font-mono font-bold text-slate-200">{readyMatch.gameRoomId}</Text>
         </Text>
 
-        <Pressable
-          onPress={() => handleEnterMatch(readyMatch.gameRoomId)}
-          className="bg-red-600 active:bg-red-700 py-3 rounded-2xl items-center flex-row justify-center border border-red-400"
-        >
-          <Swords color="#ffffff" size={18} className="mr-2" />
-          <Text className="text-white font-black text-sm uppercase tracking-wider">
-            ENTRAR AL PARTIDO AHORA
-          </Text>
-        </Pressable>
+        <View className="gap-2">
+          <Pressable
+            onPress={() => handleEnterMatch(readyMatch.gameRoomId)}
+            className="bg-emerald-500 active:bg-emerald-600 py-3 rounded-2xl items-center flex-row justify-center border border-emerald-400"
+          >
+            <Swords color="#020617" size={18} className="mr-2" />
+            <Text className="text-slate-950 font-black text-sm uppercase tracking-wider">
+              {isRivalWaiting ? 'ENTRAR AHORA (TE ESPERA)' : 'ENTRAR AL PARTIDO AHORA'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            disabled={notifyingRival || cooldownSec > 0}
+            onPress={handleNotifyRival}
+            className={`py-2.5 rounded-2xl items-center flex-row justify-center gap-1.5 border ${
+              notifyingRival || cooldownSec > 0
+                ? 'bg-slate-800 border-slate-700'
+                : 'bg-amber-500 active:bg-amber-600 border-amber-400'
+            }`}
+          >
+            <BellRing color={notifyingRival || cooldownSec > 0 ? '#94a3b8' : '#020617'} size={15} />
+            <Text
+              className={`font-black text-xs uppercase tracking-wider ${
+                notifyingRival || cooldownSec > 0 ? 'text-slate-400' : 'text-slate-950'
+              }`}
+            >
+              {notifyingRival
+                ? 'Enviando Push...'
+                : cooldownSec > 0
+                ? `Reenviar Push en ${cooldownSec}s`
+                : 'Notificar al Rival (Push)'}
+            </Text>
+          </Pressable>
+        </View>
       </View>
     );
   }

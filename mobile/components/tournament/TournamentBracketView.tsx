@@ -11,9 +11,28 @@ import {
 } from '../../../src/domain/tournament';
 import {
   claimTournamentWalkoverApi,
+  formatInviteDeliveryMessage,
+  getTournamentMatchContextApi,
   inviteTournamentOpponentApi,
+  TournamentMatchContext,
 } from '../../services/tournamentApi';
-import { Trophy, Swords, Zap, Bell, Check, Clock, ShieldAlert, ArrowLeft, X } from 'lucide-react-native';
+import { Trophy, Swords, Zap, Bell, BellRing, Clock, ArrowLeft, X, Wifi, WifiOff } from 'lucide-react-native';
+
+const NO_SHOW_TIMEOUT_MS = 180_000;
+
+function mapDbMatchStatus(dbStatus: string): 'pending' | 'live' | 'completed' {
+  switch (dbStatus) {
+    case 'ready':
+    case 'playing':
+    case 'in_progress':
+      return 'live';
+    case 'no_show':
+    case 'completed':
+      return 'completed';
+    default:
+      return 'pending';
+  }
+}
 
 export interface TournamentPlayer {
   id: string;
@@ -52,12 +71,29 @@ export function TournamentBracketView({
   onClose,
   onJoinMatchRoom,
 }: TournamentBracketViewProps) {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const [matches, setMatches] = useState<TournamentMatch[]>([]);
+  const [matchContext, setMatchContext] = useState<TournamentMatchContext | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedRound, setSelectedRound] = useState<number>(1);
   const [inviteCooldowns, setInviteCooldowns] = useState<Record<string, number>>({});
   const [actionBusyMatchId, setActionBusyMatchId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const loadMatchContext = useCallback(async () => {
+    if (!user?.id) return;
+    const res = await getTournamentMatchContextApi({ eventId });
+    if (res.success) {
+      setMatchContext(res.match);
+      if (res.match && res.match.inviteCooldownSeconds > 0) {
+        const endAt = Date.now() + res.match.inviteCooldownSeconds * 1000;
+        setInviteCooldowns((prev) => ({
+          ...prev,
+          [res.match!.matchId]: Math.max(prev[res.match!.matchId] || 0, endAt),
+        }));
+      }
+    }
+  }, [eventId, user?.id]);
 
   // ── Fetch de partidos y llaves del torneo ─────────────────
   const fetchMatches = useCallback(async () => {
@@ -118,7 +154,7 @@ export function TournamentBracketView({
                 isWinner: m.winner_id === p2.id,
               }
             : null,
-          status: m.status === 'in_progress' ? 'live' : m.status,
+          status: mapDbMatchStatus(m.status),
           game_room_id: m.game_room_id,
           best_of: m.best_of,
           series_game: m.series_game,
@@ -152,6 +188,7 @@ export function TournamentBracketView({
 
   useEffect(() => {
     fetchMatches();
+    loadMatchContext();
 
     // Suscripción Realtime para actualizar llaves cuando termine un partido
     const channel = supabase
@@ -166,14 +203,20 @@ export function TournamentBracketView({
         },
         () => {
           fetchMatches();
+          loadMatchContext();
         }
       )
       .subscribe();
 
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    const contextPoll = setInterval(() => loadMatchContext(), 15000);
+
     return () => {
+      clearInterval(tick);
+      clearInterval(contextPoll);
       supabase.removeChannel(channel);
     };
-  }, [eventId, fetchMatches]);
+  }, [eventId, fetchMatches, loadMatchContext]);
 
   // Lista de rondas
   const startRound = getInitialRoundNumber(maxParticipants);
@@ -198,26 +241,37 @@ export function TournamentBracketView({
   const handleInvite = async (match: TournamentMatch, opponentId: string) => {
     if (!match.game_room_id) return;
     const now = Date.now();
-    if (inviteCooldowns[opponentId] && now - inviteCooldowns[opponentId] < 30000) {
-      Alert.alert('Espera un momento', 'Ya has enviado un aviso recientemente.');
+    const cooldownEnd = inviteCooldowns[match.id] || 0;
+    if (cooldownEnd > now) {
+      const remaining = Math.ceil((cooldownEnd - now) / 1000);
+      Alert.alert('Espera un momento', `Puedes volver a enviar un aviso push en ${remaining}s.`);
       return;
     }
 
     setActionBusyMatchId(match.id);
     try {
       const res = await inviteTournamentOpponentApi({
+        matchId: match.id,
         opponentId,
         roomId: match.game_room_id,
         eventTitle,
-        senderName: user?.email?.split('@')[0] || 'Tu oponente',
+        senderName: profile?.username || user?.email?.split('@')[0] || 'Tu oponente',
       });
 
       if (res.success) {
         triggerHaptic('success');
-        setInviteCooldowns((prev) => ({ ...prev, [opponentId]: Date.now() }));
-        Alert.alert('Aviso enviado', 'Tu oponente ha recibido la notificación de partida.');
+        const cooldownSec = res.retryAfterSeconds ?? 60;
+        setInviteCooldowns((prev) => ({ ...prev, [match.id]: Date.now() + cooldownSec * 1000 }));
+        Alert.alert('🔔 Aviso enviado', formatInviteDeliveryMessage(res));
+        loadMatchContext();
       } else {
-        Alert.alert('Error al avisar', res.error || 'No se pudo contactar al oponente.');
+        if (res.retryAfterSeconds && res.retryAfterSeconds > 0) {
+          setInviteCooldowns((prev) => ({
+            ...prev,
+            [match.id]: Date.now() + res.retryAfterSeconds! * 1000,
+          }));
+        }
+        Alert.alert('No se pudo avisar', res.error || 'No se pudo contactar al oponente.');
       }
     } finally {
       setActionBusyMatchId(null);
@@ -259,56 +313,143 @@ export function TournamentBracketView({
       </View>
 
       {/* ── Tu Partido Activo (Destacado) ────────────────────── */}
-      {userActiveMatch && (
-        <View className="bg-gradient-to-r from-amber-950/40 via-yellow-950/20 to-slate-900 border border-amber-500/50 p-4 rounded-3xl mb-4 shadow-[0_0_20px_rgba(250,204,21,0.1)]">
-          <View className="flex-row items-center justify-between mb-2">
-            <View className="flex-row items-center gap-1.5">
-              <Zap color="#fbbf24" size={16} />
-              <Text className="text-amber-400 font-black text-xs uppercase tracking-wider">
-                Tu Partido Activo — {getRoundDisplayName(userActiveMatch.round, maxParticipants)}
-              </Text>
+      {userActiveMatch && (() => {
+        const activeOppId =
+          userActiveMatch.player1?.id === user?.id
+            ? userActiveMatch.player2?.id
+            : userActiveMatch.player1?.id;
+        const activeCooldownSec = Math.max(
+          0,
+          Math.ceil(((inviteCooldowns[userActiveMatch.id] || 0) - nowMs) / 1000)
+        );
+        const activeWaitingSince = userActiveMatch.waiting_since || matchContext?.waitingSince || null;
+        const activeWaitingPlayerId = userActiveMatch.waiting_player_id || matchContext?.waitingPlayerId || null;
+        const isRivalWaiting = Boolean(activeWaitingSince && activeOppId && activeWaitingPlayerId === activeOppId);
+        const isMeWaiting = Boolean(activeWaitingSince && activeWaitingPlayerId === user?.id);
+        const waitRemSec = activeWaitingSince
+          ? Math.max(0, Math.ceil((NO_SHOW_TIMEOUT_MS - (nowMs - new Date(activeWaitingSince).getTime())) / 1000))
+          : 0;
+        const isBusyActive = actionBusyMatchId === userActiveMatch.id;
+
+        return (
+          <View className="bg-slate-900 border border-amber-500/60 p-4 rounded-3xl mb-4">
+            <View className="flex-row items-center justify-between mb-2">
+              <View className="flex-row items-center gap-1.5 flex-1 mr-2">
+                <Zap color="#fbbf24" size={16} />
+                <Text className="text-amber-400 font-black text-xs uppercase tracking-wider" numberOfLines={1}>
+                  Tu Cruce Activo — {getRoundDisplayName(userActiveMatch.round)}
+                </Text>
+              </View>
+              <View className={`px-2 py-0.5 rounded-full border ${isRivalWaiting ? 'bg-emerald-500/20 border-emerald-400/50' : 'bg-red-500/20 border-red-500/40'}`}>
+                <Text className={`font-black text-[9px] uppercase ${isRivalWaiting ? 'text-emerald-300' : 'text-red-400'}`}>
+                  {isRivalWaiting ? 'Rival en Mesa' : 'En Curso'}
+                </Text>
+              </View>
             </View>
-            <View className="bg-red-500/20 border border-red-500/40 px-2 py-0.5 rounded-full">
-              <Text className="text-red-400 font-black text-[9px] uppercase">En Curso</Text>
+
+            <View className="flex-row items-center justify-between bg-black/40 p-3 rounded-2xl border border-white/5 my-2">
+              <View className="flex-1 items-center">
+                <Text className="text-white font-bold text-xs" numberOfLines={1}>
+                  {userActiveMatch.player1?.name || 'Esperando rival'}
+                </Text>
+                {userActiveMatch.player1?.id === user?.id && (
+                  <Text className="text-amber-400 text-[9px] font-bold">(Tú)</Text>
+                )}
+              </View>
+
+              <Text className="text-slate-500 font-black text-sm px-2">VS</Text>
+
+              <View className="flex-1 items-center">
+                <Text className="text-white font-bold text-xs" numberOfLines={1}>
+                  {userActiveMatch.player2?.name || 'Esperando rival'}
+                </Text>
+                {userActiveMatch.player2?.id === user?.id && (
+                  <Text className="text-amber-400 text-[9px] font-bold">(Tú)</Text>
+                )}
+              </View>
             </View>
+
+            {/* Estado online/push del rival */}
+            {matchContext?.matchId === userActiveMatch.id && matchContext.opponent && (
+              <View className="flex-row items-center justify-center gap-2 mb-2.5">
+                <View className={`flex-row items-center gap-1 px-2 py-0.5 rounded-full border ${matchContext.opponent.isOnline ? 'bg-emerald-500/15 border-emerald-400/30' : 'bg-slate-800 border-slate-700'}`}>
+                  {matchContext.opponent.isOnline ? <Wifi color="#34d399" size={10} /> : <WifiOff color="#94a3b8" size={10} />}
+                  <Text className={`text-[10px] font-bold ${matchContext.opponent.isOnline ? 'text-emerald-300' : 'text-slate-400'}`}>
+                    {matchContext.opponent.isOnline ? 'Rival en línea' : 'Desconectado'}
+                  </Text>
+                </View>
+                <View className={`flex-row items-center gap-1 px-2 py-0.5 rounded-full border ${matchContext.opponent.hasPushEnabled ? 'bg-amber-500/15 border-amber-400/30' : 'bg-slate-800 border-slate-700'}`}>
+                  <Bell color={matchContext.opponent.hasPushEnabled ? '#fbbf24' : '#94a3b8'} size={10} />
+                  <Text className={`text-[10px] font-bold ${matchContext.opponent.hasPushEnabled ? 'text-amber-300' : 'text-slate-400'}`}>
+                    {matchContext.opponent.hasPushEnabled ? 'Push activo' : 'Sin Push'}
+                  </Text>
+                </View>
+              </View>
+            )}
+
+            {activeWaitingSince && (
+              <View className="bg-amber-500/10 border border-amber-400/30 px-3 py-1.5 rounded-xl flex-row items-center justify-between mb-2.5">
+                <Text className="text-amber-300 text-[11px] font-bold">
+                  {isMeWaiting ? '⏳ Esperando a tu rival' : '⚠️ Tu rival te espera en la mesa'}
+                </Text>
+                <Text className="text-amber-200 font-mono text-xs font-black">
+                  {waitRemSec > 0 ? `${Math.floor(waitRemSec / 60)}:${String(waitRemSec % 60).padStart(2, '0')}` : '0:00'}
+                </Text>
+              </View>
+            )}
+
+            {/* Botones de Acción */}
+            {userActiveMatch.game_room_id && activeOppId && (
+              <View className="gap-2 mt-1">
+                <Pressable
+                  onPress={() => onJoinMatchRoom && onJoinMatchRoom(userActiveMatch.game_room_id!)}
+                  className="bg-emerald-500 active:bg-emerald-600 p-3 rounded-2xl items-center flex-row justify-center gap-1.5"
+                >
+                  <Swords color="#020617" size={16} />
+                  <Text className="text-slate-950 font-black text-xs uppercase tracking-wider">
+                    {isRivalWaiting ? '¡Entrar Ahora! Tu rival espera' : 'Entrar a la Mesa'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  disabled={isBusyActive || activeCooldownSec > 0}
+                  onPress={() => handleInvite(userActiveMatch, activeOppId)}
+                  className={`p-2.5 rounded-2xl items-center flex-row justify-center gap-1.5 border ${
+                    isBusyActive || activeCooldownSec > 0
+                      ? 'bg-slate-800 border-slate-700'
+                      : 'bg-amber-500 active:bg-amber-600 border-amber-400'
+                  }`}
+                >
+                  <BellRing color={isBusyActive || activeCooldownSec > 0 ? '#94a3b8' : '#020617'} size={15} />
+                  <Text
+                    className={`font-black text-xs uppercase tracking-wider ${
+                      isBusyActive || activeCooldownSec > 0 ? 'text-slate-400' : 'text-slate-950'
+                    }`}
+                  >
+                    {isBusyActive
+                      ? 'Enviando Push...'
+                      : activeCooldownSec > 0
+                      ? `Reenviar Push en ${activeCooldownSec}s`
+                      : 'Notificar al Rival (Push)'}
+                  </Text>
+                </Pressable>
+
+                {isMeWaiting && waitRemSec === 0 && (
+                  <Pressable
+                    disabled={isBusyActive}
+                    onPress={() => handleClaimWalkover(userActiveMatch.id)}
+                    className="bg-amber-400 active:bg-amber-500 p-2.5 rounded-2xl items-center justify-center"
+                  >
+                    <Text className="text-slate-950 font-black text-xs uppercase tracking-wider">
+                      ⚖️ Reclamar Victoria por Walkover
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
           </View>
-
-          <View className="flex-row items-center justify-between bg-black/40 p-3 rounded-2xl border border-white/5 my-2">
-            <View className="flex-1 items-center">
-              <Text className="text-white font-bold text-xs" numberOfLines={1}>
-                {userActiveMatch.player1?.name || 'Esperando rival'}
-              </Text>
-              {userActiveMatch.player1?.id === user?.id && (
-                <Text className="text-amber-400 text-[9px] font-bold">(Tú)</Text>
-              )}
-            </View>
-
-            <Text className="text-slate-500 font-black text-sm px-2">VS</Text>
-
-            <View className="flex-1 items-center">
-              <Text className="text-white font-bold text-xs" numberOfLines={1}>
-                {userActiveMatch.player2?.name || 'Esperando rival'}
-              </Text>
-              {userActiveMatch.player2?.id === user?.id && (
-                <Text className="text-amber-400 text-[9px] font-bold">(Tú)</Text>
-              )}
-            </View>
-          </View>
-
-          {/* Botón de Entrada al Match */}
-          {userActiveMatch.game_room_id && (
-            <Pressable
-              onPress={() => onJoinMatchRoom && onJoinMatchRoom(userActiveMatch.game_room_id!)}
-              className="bg-amber-500 active:bg-amber-600 p-3 rounded-2xl items-center flex-row justify-center gap-1.5 mt-1"
-            >
-              <Swords color="#020617" size={16} />
-              <Text className="text-slate-950 font-black text-xs uppercase tracking-wider">
-                Entrar a la Sala de Juego
-              </Text>
-            </Pressable>
-          )}
-        </View>
-      )}
+        );
+      })()}
 
       {/* ── Selector Horizontal de Rondas ────────────────────── */}
       <View className="mb-4">
@@ -336,7 +477,7 @@ export function TournamentBracketView({
                     isActive ? 'text-slate-950 font-black' : 'text-slate-400'
                   }`}
                 >
-                  {getRoundDisplayName(r, maxParticipants)}
+                  {getRoundDisplayName(r)}
                 </Text>
                 {isCompleted && (
                   <Text className={`text-[10px] ${isActive ? 'text-slate-950' : 'text-emerald-400'}`}>
@@ -473,15 +614,32 @@ export function TournamentBracketView({
                       </Pressable>
                     )}
 
-                    {opponentId && match.game_room_id && (
-                      <Pressable
-                        disabled={isBusy}
-                        onPress={() => handleInvite(match, opponentId)}
-                        className="bg-slate-800 active:bg-slate-700 p-2.5 rounded-xl border border-slate-700 items-center justify-center"
-                      >
-                        <Bell color="#fbbf24" size={15} />
-                      </Pressable>
-                    )}
+                    {opponentId && match.game_room_id && (() => {
+                      const matchCooldownSec = Math.max(
+                        0,
+                        Math.ceil(((inviteCooldowns[match.id] || 0) - nowMs) / 1000)
+                      );
+                      return (
+                        <Pressable
+                          disabled={isBusy || matchCooldownSec > 0}
+                          onPress={() => handleInvite(match, opponentId)}
+                          className={`px-3 py-2.5 rounded-xl border flex-row items-center justify-center gap-1 ${
+                            isBusy || matchCooldownSec > 0
+                              ? 'bg-slate-800 border-slate-700'
+                              : 'bg-amber-500/15 active:bg-amber-500/25 border-amber-500/40'
+                          }`}
+                        >
+                          <Bell color={isBusy || matchCooldownSec > 0 ? '#94a3b8' : '#fbbf24'} size={14} />
+                          <Text
+                            className={`text-xs font-bold ${
+                              isBusy || matchCooldownSec > 0 ? 'text-slate-400' : 'text-amber-300'
+                            }`}
+                          >
+                            {matchCooldownSec > 0 ? `${matchCooldownSec}s` : 'Push'}
+                          </Text>
+                        </Pressable>
+                      );
+                    })()}
 
                     {match.waiting_player_id === user?.id && (
                       <Pressable

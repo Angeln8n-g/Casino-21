@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { View, Text, Pressable, Platform, StatusBar as RNStatusBar } from 'react-native';
 import { Image } from 'expo-image';
-import { useRouter } from 'expo-router';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Smile } from 'lucide-react-native';
 import { supabase } from '../services/supabase';
+import { socketService } from '../services/socket';
+import { TournamentWaitingRoomView } from '../components/tournament/TournamentWaitingRoomView';
 import { useGame } from '../hooks/useGame';
 import { useAuth } from '../hooks/useAuth';
 import { useAudio } from '../hooks/useAudio';
@@ -72,6 +74,7 @@ const didLocalPlayerWin = (state: GameState, playerId: string | null) => {
 
 export default function GameScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ roomId?: string; isTournament?: string }>();
   const insets = useSafeAreaInsets();
   const { user, profile } = useAuth();
   const { playSfx, muted, toggleMuted } = useAudio();
@@ -635,6 +638,30 @@ export default function GameScreen() {
 
   const androidStatusBar = Platform.OS === 'android' ? (RNStatusBar.currentHeight ?? 32) : 0;
   const safeTop = Math.max(insets.top, androidStatusBar, 36) + 6;
+
+  const paramRoomId = Array.isArray(params.roomId) ? params.roomId[0] : params.roomId;
+  const activeRoomCode = (roomId || paramRoomId || '').toUpperCase();
+  const isTournamentWaitScreen =
+    !gameState &&
+    Boolean(activeRoomCode) &&
+    (params.isTournament === 'true' || activeRoomCode.startsWith('T'));
+
+  if (isTournamentWaitScreen) {
+    return (
+      <TournamentWaitingRoomView
+        roomId={activeRoomCode}
+        playerName={profile?.username || 'Jugador'}
+        onLeave={() => {
+          try {
+            const socket = socketService.getSocket();
+            socket.emit('cancel_room', { roomId: activeRoomCode, reason: 'tournament_wait_cancelled' });
+          } catch {}
+          resetMatch();
+          router.replace('/(tabs)/events');
+        }}
+      />
+    );
+  }
 
   return (
     <View

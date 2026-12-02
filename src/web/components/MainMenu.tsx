@@ -26,6 +26,7 @@ import { AudioControlButton } from './AudioControlButton';
 import { QRCodeSVG } from 'qrcode.react';
 import { LobbyMusicSelector } from './LobbyMusicSelector';
 import { TournamentLobbyBanner } from './tournament/TournamentLobbyBanner';
+import { TournamentWaitingRoomCard } from './tournament/TournamentWaitingRoomCard';
 import { ReferralModal } from './championship/ReferralModal';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import mainMenuBg from '../../Public/background.webp';
@@ -81,7 +82,14 @@ export function MainMenu() {
   const previousPlayersInRoomRef = useRef(0);
   const [linkCopied, setLinkCopied] = useState(false);
   const [pendingTournamentMatch, setPendingTournamentMatch] = useState<{gameRoomId: string; eventId: string} | null>(null);
-  const [pendingTournamentInvite, setPendingTournamentInvite] = useState<{roomId: string; eventTitle: string; senderName: string} | null>(null);
+  const [pendingTournamentInvite, setPendingTournamentInvite] = useState<{
+    roomId: string;
+    eventTitle: string;
+    senderName: string;
+    roundName?: string;
+    message?: string;
+    isSenderWaiting?: boolean;
+  } | null>(null);
   const [tournamentLiveNotice, setTournamentLiveNotice] = useState<{ eventId: string; text: string } | null>(null);
   const [tournamentRewardModal, setTournamentRewardModal] = useState<{
     eventId: string;
@@ -93,6 +101,7 @@ export function MainMenu() {
   } | null>(null);
   const [isReferralModalOpen, setIsReferralModalOpen] = useState(false);
   const joinParamHandled = useRef(false);
+  const inviteRoomParamHandled = useRef(false);
   const hasRequestedStateRef = useRef(false);
 
   const showLobbyDesktop = desktopTab === 'all' || desktopTab === 'lobby';
@@ -202,9 +211,26 @@ export function MainMenu() {
       setDesktopTab('social');
       setMobileTab('social');
     };
+    const handleOpenEventsTab = (e: Event) => {
+      const targetEventId = (e as CustomEvent)?.detail?.eventId;
+      if (targetEventId) {
+        try {
+          sessionStorage.setItem('casino21_open_tournament_id', String(targetEventId));
+        } catch {}
+      }
+      setDesktopTab('events');
+      setMobileTab('events');
+      if (targetEventId) {
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('open_tournament_bracket', { detail: { eventId: targetEventId } }));
+        }, 80);
+      }
+    };
     window.addEventListener('open_social_tab', handleOpenSocialTab);
+    window.addEventListener('open_events_tab', handleOpenEventsTab);
     return () => {
       window.removeEventListener('open_social_tab', handleOpenSocialTab);
+      window.removeEventListener('open_events_tab', handleOpenEventsTab);
     };
   }, []);
 
@@ -214,46 +240,79 @@ export function MainMenu() {
     }
   }, [profile]);
 
-  // ─── Auto-join via ?joinInviteRoomId= and ?openSocial= query params ───
+  // ─── Auto-join / Deep-link via ?joinInviteRoomId=, ?openSocial= y ?openTab=events&eventId= ───
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const joinInviteRoomId = params.get('joinInviteRoomId');
     const openSocial = params.get('openSocial');
-    
-    if (joinInviteRoomId || openSocial) {
-      const url = new URL(window.location.href);
-      
-      if (joinInviteRoomId) {
+    const openTab = params.get('openTab');
+    const deepLinkEventId = params.get('eventId');
+
+    if (!joinInviteRoomId && !openSocial && !openTab) return;
+
+    const url = new URL(window.location.href);
+    let urlModified = false;
+
+    if (openSocial) {
+      url.searchParams.delete('openSocial');
+      urlModified = true;
+      setDesktopTab('social');
+      setMobileTab('social');
+    }
+
+    if (openTab === 'events') {
+      url.searchParams.delete('openTab');
+      if (deepLinkEventId) {
+        url.searchParams.delete('eventId');
+        try {
+          sessionStorage.setItem('casino21_open_tournament_id', deepLinkEventId);
+        } catch {}
+      }
+      urlModified = true;
+      setDesktopTab('events');
+      setMobileTab('events');
+      if (deepLinkEventId) {
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('open_tournament_bracket', { detail: { eventId: deepLinkEventId } }));
+        }, 120);
+      }
+    }
+
+    if (joinInviteRoomId && !inviteRoomParamHandled.current) {
+      const normalizedRoom = joinInviteRoomId.trim().toUpperCase();
+      setRoomIdInput(normalizedRoom);
+
+      // Esperar a que cargue el perfil antes de consumir el parámetro y emitir join_room
+      if (profile?.username) {
+        inviteRoomParamHandled.current = true;
         url.searchParams.delete('joinInviteRoomId');
         url.searchParams.delete('invitationId');
-        // Delete isTournament if present as well to clean the URL
         url.searchParams.delete('isTournament');
-        setRoomIdInput(joinInviteRoomId.toUpperCase());
-        
-        if (profile?.username) {
-          socketService.connect().then(socket => {
-            const isTournament = joinInviteRoomId.toUpperCase().startsWith('T');
-            if (isTournament) {
-              localStorage.setItem('casino21_isTournament', 'true');
-            } else {
-              localStorage.removeItem('casino21_isTournament');
-            }
-            socket.emit('join_room', { 
-              roomId: joinInviteRoomId.toUpperCase(), 
-              playerName: profile.username,
-              isTournament
-            });
-          }).catch(err => setError(err.message || 'Error conectando al servidor...'));
+        url.searchParams.delete('eventId');
+        urlModified = true;
+
+        const isTournament =
+          params.get('isTournament') === 'true' || normalizedRoom.startsWith('T');
+        if (isTournament) {
+          localStorage.setItem('casino21_isTournament', 'true');
+        } else {
+          localStorage.removeItem('casino21_isTournament');
         }
+
+        socketService
+          .connect()
+          .then((socket) => {
+            socket.emit('join_room', {
+              roomId: normalizedRoom,
+              playerName: profile.username,
+              isTournament,
+            });
+          })
+          .catch((err) => setError(err.message || 'Error conectando al servidor...'));
       }
-      
-      if (openSocial) {
-        url.searchParams.delete('openSocial');
-        // Cambiar pestañas a la sección social
-        setDesktopTab('social');
-        setMobileTab('social');
-      }
-      
+    }
+
+    if (urlModified) {
       window.history.replaceState({}, '', url.pathname + url.search);
     }
   }, [profile?.username]);
@@ -294,7 +353,7 @@ export function MainMenu() {
           socket.emit('join_room', { roomId: savedRoomId, playerName: profile.username });
         }
 
-        socket.on('room_created', ({ roomId, playerId, betAmount, mode }) => {
+        socket.on('room_created', ({ roomId, playerId, betAmount, mode, isTournament }) => {
           playSfx('cardPlay', { volumeMultiplier: 0.8 });
           setCurrentRoomId(roomId);
           setLocalPlayerId(playerId);
@@ -303,7 +362,11 @@ export function MainMenu() {
           localStorage.setItem('casino21_roomId', roomId);
           localStorage.setItem('casino21_playerId', playerId);
           localStorage.removeItem('casino21_spectatorRoomId');
-          localStorage.removeItem('casino21_isTournament');
+          if (isTournament || (typeof roomId === 'string' && roomId.toUpperCase().startsWith('T'))) {
+            localStorage.setItem('casino21_isTournament', 'true');
+          } else {
+            localStorage.removeItem('casino21_isTournament');
+          }
           setPlayersInRoom([playerName]);
           setPlayersInRoomData([{ name: playerName, id: playerId, avatar: profile?.equipped_avatar || profile?.avatar_url }]);
           setCountdown(null);
@@ -311,7 +374,7 @@ export function MainMenu() {
           setError('');
         });
 
-        socket.on('room_joined', ({ roomId, playerId, betAmount, mode }) => {
+        socket.on('room_joined', ({ roomId, playerId, betAmount, mode, isTournament }) => {
           playSfx('cardPlay', { volumeMultiplier: 0.8 });
           setCurrentRoomId(roomId);
           setLocalPlayerId(playerId);
@@ -320,7 +383,11 @@ export function MainMenu() {
           localStorage.setItem('casino21_roomId', roomId);
           localStorage.setItem('casino21_playerId', playerId);
           localStorage.removeItem('casino21_spectatorRoomId');
-          localStorage.removeItem('casino21_isTournament');
+          if (isTournament || (typeof roomId === 'string' && roomId.toUpperCase().startsWith('T'))) {
+            localStorage.setItem('casino21_isTournament', 'true');
+          } else {
+            localStorage.removeItem('casino21_isTournament');
+          }
           setCountdown(null);
           setView('waiting');
           setError('');
@@ -415,6 +482,8 @@ export function MainMenu() {
             setError('El desafío fue cancelado.');
           } else if (reason === 'escrow_failed') {
             setError('La sala fue cerrada porque alguien no tenía suficientes monedas.');
+          } else if (reason === 'tournament_wait_cancelled') {
+            setError('');
           } else {
             setError(`La sala ${roomId} fue cerrada.`);
           }
@@ -447,10 +516,36 @@ export function MainMenu() {
           setTimeout(() => setPendingTournamentMatch(null), 30000);
         });
 
-        socket.on('tournament_invite', (data: { roomId: string; eventTitle: string; senderName: string }) => {
+        socket.on('tournament_invite', (data: {
+          roomId: string;
+          eventTitle: string;
+          senderName: string;
+          roundName?: string;
+          message?: string;
+          isSenderWaiting?: boolean;
+        }) => {
           setPendingTournamentInvite(data);
-          playSfx('chipsClink');
-          setTimeout(() => setPendingTournamentInvite(null), 30000);
+          playSfx('notification');
+          setTimeout(() => setPendingTournamentInvite(null), 45000);
+        });
+
+        socket.on('tournament_opponent_waiting', (data: {
+          roomId: string;
+          eventId: string;
+          eventTitle?: string;
+          roundName?: string;
+          waitingPlayerName: string;
+        }) => {
+          setPendingTournamentInvite({
+            roomId: data.roomId,
+            eventTitle: data.eventTitle || 'Torneo Oficial',
+            senderName: data.waitingPlayerName || 'Tu rival',
+            roundName: data.roundName,
+            isSenderWaiting: true,
+          });
+          playSfx('notification');
+          window.dispatchEvent(new CustomEvent('tournament_Refresh'));
+          setTimeout(() => setPendingTournamentInvite(null), 60000);
         });
 
         socket.on('tournament_started', (data: { eventId: string; eventTitle: string }) => {
@@ -519,6 +614,7 @@ export function MainMenu() {
         socket.off('room_joined_as_spectator');
         socket.off('tournament_ready');
         socket.off('tournament_invite');
+        socket.off('tournament_opponent_waiting');
         socket.off('tournament_started');
         socket.off('tournament_checkin_open');
         socket.off('tournament_walkover_won');
@@ -683,6 +779,19 @@ export function MainMenu() {
 
   // ─── Waiting Room View ───
   if (view === 'waiting') {
+    if (currentRoomId && currentRoomId.toUpperCase().startsWith('T')) {
+      return (
+        <TournamentWaitingRoomCard
+          roomId={currentRoomId}
+          playerName={playerName}
+          playerAvatar={profile?.equipped_avatar || profile?.avatar_url}
+          playersInRoomData={playersInRoomData}
+          countdown={countdown}
+          onCancelRoom={handleCancelRoom}
+        />
+      );
+    }
+
     const qrSize =
       typeof window !== 'undefined'
         ? Math.min(170, Math.max(120, Math.round(window.innerWidth * 0.36)))
@@ -1157,6 +1266,11 @@ export function MainMenu() {
               onClick={() => {
                 const targetId = tournamentLiveNotice.eventId;
                 setTournamentLiveNotice(null);
+                if (targetId) {
+                  try {
+                    sessionStorage.setItem('casino21_open_tournament_id', targetId);
+                  } catch {}
+                }
                 setMobileTab('events');
                 setDesktopTab('events');
                 setTimeout(() => {
@@ -1171,7 +1285,8 @@ export function MainMenu() {
 
           {/* Tournament Invite Notification */}
           {pendingTournamentInvite && (
-            <div className="bg-casino-emerald/10 text-casino-emerald p-3 rounded-xl text-center text-sm border border-casino-emerald/30 animate-slide-down font-medium cursor-pointer hover:bg-casino-emerald/20 transition-colors"
+            <div
+              className="bg-emerald-950/90 text-emerald-200 p-3.5 rounded-2xl text-sm border border-emerald-400/50 animate-slide-down font-bold cursor-pointer hover:bg-emerald-900/80 transition-colors flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg"
               onClick={() => {
                 window.dispatchEvent(new CustomEvent('join_game_from_invite', {
                   detail: { roomId: pendingTournamentInvite.roomId, isTournament: true, isSpectator: false }
@@ -1179,8 +1294,17 @@ export function MainMenu() {
                 setPendingTournamentInvite(null);
               }}
             >
-              <span className="mr-1">⚔️</span>
-              ¡Tu oponente {pendingTournamentInvite.senderName} te está esperando para tu partida de torneo! — Haz clic para jugar
+              <div className="flex items-center gap-2.5 text-left">
+                <span className="text-lg shrink-0">⚔️</span>
+                <span>
+                  {pendingTournamentInvite.isSenderWaiting
+                    ? `¡${pendingTournamentInvite.senderName} ya te está esperando en la mesa${pendingTournamentInvite.roundName ? ` (${pendingTournamentInvite.roundName})` : ''} de "${pendingTournamentInvite.eventTitle}"!`
+                    : `¡${pendingTournamentInvite.senderName} te llama a jugar tu cruce${pendingTournamentInvite.roundName ? ` de ${pendingTournamentInvite.roundName}` : ''} en "${pendingTournamentInvite.eventTitle}"!`}
+                </span>
+              </div>
+              <span className="shrink-0 px-3.5 py-1.5 rounded-xl bg-emerald-400 text-black text-xs font-black uppercase tracking-wider">
+                Entrar a Jugar →
+              </span>
             </div>
           )}
 
@@ -1235,6 +1359,11 @@ export function MainMenu() {
 
           <TournamentLobbyBanner
             onOpenEvents={(targetEventId) => {
+              if (targetEventId) {
+                try {
+                  sessionStorage.setItem('casino21_open_tournament_id', targetEventId);
+                } catch {}
+              }
               setMobileTab('events');
               setDesktopTab('events');
               if (targetEventId) {
@@ -1636,6 +1765,11 @@ export function MainMenu() {
                 onClick={() => {
                   const evId = tournamentRewardModal.eventId;
                   setTournamentRewardModal(null);
+                  if (evId) {
+                    try {
+                      sessionStorage.setItem('casino21_open_tournament_id', evId);
+                    } catch {}
+                  }
                   setMobileTab('events');
                   setDesktopTab('events');
                   setTimeout(() => {

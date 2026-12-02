@@ -13,6 +13,7 @@ interface MatchCardProps {
   onInviteOpponent: (opponentId: string, match: TournamentMatch) => void;
   onClaimWalkover?: (matchId: string) => void;
   inviteCooldowns: Record<string, number>;
+  invitingMatchId?: string | null;
   onViewPlayer?: (playerId: string) => void;
 }
 
@@ -25,6 +26,7 @@ export function MatchCard({
   onInviteOpponent,
   onClaimWalkover,
   inviteCooldowns,
+  invitingMatchId,
   onViewPlayer,
 }: MatchCardProps) {
   const { round, position, player1, player2, status, game_room_id } = match;
@@ -103,7 +105,7 @@ export function MatchCard({
         ? `👑 Gran Final (Juego ${match.series_game || position} de Mejor de ${match.best_of})`
         : '👑 Gran Final — ¡El ganador se corona Campeón!';
     }
-    const nextRoundName = getRoundDisplayName(round + 1, maxParticipants);
+    const nextRoundName = getRoundDisplayName(round + 1);
     const nextPos = Math.ceil(position / 2);
     return `El ganador avanza a ${nextRoundName} (Partido ${nextPos})`;
   };
@@ -289,23 +291,24 @@ export function MatchCard({
         </button>
       )}
 
-      {/* Avisar al Rival */}
-      {opponentId && !isCooldownActive && status !== 'completed' && (
+      {/* Avisar al Rival (Push + Alerta en Vivo) */}
+      {opponentId && game_room_id && !isCooldownActive && status !== 'completed' && (
         <button
           type="button"
+          disabled={invitingMatchId === match.id}
           onClick={(e) => {
             e.stopPropagation();
             onInviteOpponent(opponentId, match);
           }}
-          className="w-full bg-casino-gold hover:bg-yellow-400 text-black font-black py-2 rounded-xl text-xs uppercase tracking-widest transition-colors"
+          className="w-full bg-casino-gold hover:bg-yellow-400 text-black font-black py-2 rounded-xl text-xs uppercase tracking-widest transition-colors disabled:opacity-60"
         >
-          🔔 Avisar a mi Rival
+          {invitingMatchId === match.id ? '⏳ Enviando Push...' : '🔔 Notificar al Rival (Push)'}
         </button>
       )}
 
-      {opponentId && isCooldownActive && status !== 'completed' && (
+      {opponentId && game_room_id && isCooldownActive && status !== 'completed' && (
         <div className="text-center py-2 bg-black/40 rounded-xl border border-white/10 text-[10px] text-slate-300 font-mono">
-          Espera {cooldownSeconds}s para volver a avisar
+          🔔 Push enviado · Reenviar en {cooldownSeconds}s
         </div>
       )}
 

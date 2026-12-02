@@ -400,7 +400,9 @@ export function getInitialRoundNumber(bracketSize: ValidBracketSize | number): n
 }
 
 export function getRoundDisplayName(roundNumber: number, finalRound: number = FINAL_ROUND_NUMBER): string {
-  const distanceToFinal = finalRound - roundNumber;
+  // Defensa ante callers que pasen `maxParticipants` (8, 16, 32) en lugar de `FINAL_ROUND_NUMBER` (4)
+  const effectiveFinalRound = finalRound > FINAL_ROUND_NUMBER ? FINAL_ROUND_NUMBER : finalRound;
+  const distanceToFinal = effectiveFinalRound - roundNumber;
   switch (distanceToFinal) {
     case 0:
       return 'Gran Final';

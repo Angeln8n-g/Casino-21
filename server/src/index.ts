@@ -16,6 +16,8 @@ import {
   handlePlayerLeftTournamentWait,
   adminResolveTournamentMatch,
   processScheduledTournamentTick,
+  notifyTournamentOpponent,
+  getTournamentMatchContext,
 } from './tournament-service';
 import { CASH_PRIZES_ENABLED } from './domain/tournament';
 import { GameState } from './domain/game-state';
@@ -284,58 +286,72 @@ app.post('/api/tournament/notify-start', requireAuth, async (req, res) => {
   }
 });
 
-// ── Endpoint REST: Invitar a oponente de torneo a su partida ────────────────
+// ── Endpoint REST: Notificar a oponente de torneo via Push + Socket + Bandeja ──
 app.post('/api/tournament/invite-opponent', requireAuth, async (req, res) => {
-  const { opponentId, roomId, eventTitle, senderName } = req.body;
-  if (!opponentId || !roomId) {
-    return res.status(400).json({ error: 'opponentId y roomId son requeridos' });
+  const { matchId, opponentId, roomId, message } = req.body || {};
+  if (!matchId && !roomId) {
+    return res.status(400).json({ error: 'matchId o roomId es requerido' });
   }
 
   const currentUser = (req as any).user;
 
   try {
-    // Validar que el solicitante sea participante de la sala
-    const room = await roomStore.get(roomId);
-    if (room) {
-      const requesterIsParticipant = room.players.some((p) => p.userId === currentUser.id);
-      if (!requesterIsParticipant) {
-        return res.status(403).json({ error: 'Forbidden: No formas parte de esta sala' });
-      }
-    }
+    const result = await notifyTournamentOpponent(io, roomStore, connectedUsers, {
+      requesterId: currentUser.id,
+      matchId: typeof matchId === 'string' ? matchId : undefined,
+      roomId: typeof roomId === 'string' ? roomId : undefined,
+      opponentId: typeof opponentId === 'string' ? opponentId : undefined,
+      customMessage: typeof message === 'string' ? message : undefined,
+    });
 
-    const isOpponentOnline = connectedUsers.has(opponentId) && (connectedUsers.get(opponentId)?.size || 0) > 0;
-
-    if (isOpponentOnline) {
-      // Emitir via socket en tiempo real
-      const opponentSockets = connectedUsers.get(opponentId)!;
-      for (const socketId of opponentSockets) {
-        io.to(socketId).emit('tournament_invite', {
-          roomId,
-          eventTitle: eventTitle || 'Torneo',
-          senderName: senderName || 'Tu rival'
-        });
-      }
-      console.log(`[Torneo Push] Invitación de partida enviada via socket a ${opponentId} (sala ${roomId})`);
-      return res.status(200).json({ success: true, method: 'socket' });
-    } else {
-      // Enviar push notification
-      await sendPushToUser(opponentId, {
-        type: 'tournament_match_invite',
-        title: '⚔️ ¡Partida de Torneo!',
-        body: `¡${senderName || 'Tu rival'} te está esperando para jugar en el torneo "${eventTitle || ''}"!`,
-        data: {
-          roomId,
-          eventId: undefined,
-          isTournament: true,
-          senderName: senderName || 'Tu rival'
-        }
+    if (!result.success) {
+      return res.status(result.statusCode || 400).json({
+        success: false,
+        error: result.error,
+        retryAfterSeconds: result.retryAfterSeconds,
       });
-      console.log(`[Torneo Push] Invitación de partida enviada via push a ${opponentId} (sala ${roomId})`);
-      return res.status(200).json({ success: true, method: 'push' });
     }
+
+    return res.status(200).json({
+      success: true,
+      method: result.delivered?.pushSent ? 'push' : result.delivered?.socketOnline ? 'socket' : 'in_app',
+      matchId: result.matchId,
+      eventId: result.eventId,
+      eventTitle: result.eventTitle,
+      roundName: result.roundName,
+      roomId: result.roomId,
+      opponentId: result.opponentId,
+      opponentName: result.opponentName,
+      retryAfterSeconds: result.retryAfterSeconds,
+      delivered: result.delivered,
+    });
   } catch (err) {
-    console.error('Error al enviar invitación de torneo al oponente:', err);
+    console.error('Error al enviar notificación de torneo al oponente:', err);
     return res.status(500).json({ error: 'Error interno de servidor' });
+  }
+});
+
+// ── Endpoint REST: Contexto del cruce activo del participante (estado rival + push + cooldown) ──
+app.get('/api/tournament/my-match-context', requireAuth, async (req, res) => {
+  const currentUser = (req as any).user;
+  const eventId = typeof req.query.eventId === 'string' ? req.query.eventId : undefined;
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId : undefined;
+  const matchId = typeof req.query.matchId === 'string' ? req.query.matchId : undefined;
+
+  if (!eventId && !roomId && !matchId) {
+    return res.status(400).json({ error: 'Se requiere eventId, roomId o matchId' });
+  }
+
+  try {
+    const context = await getTournamentMatchContext(connectedUsers, currentUser.id, {
+      eventId,
+      roomId,
+      matchId,
+    });
+    return res.status(200).json({ success: true, match: context });
+  } catch (err: any) {
+    console.error('Error consultando contexto de cruce de torneo:', err);
+    return res.status(500).json({ error: err?.message || 'Error interno de servidor' });
   }
 });
 
@@ -1259,8 +1275,8 @@ io.on('connection', async (socket) => {
     console.log(`Desafío ${roomId} enviado por ${playerName} a ${receiverId} (${isReceiverOnline ? 'Online' : 'Offline'})`);
   });
 
-  socket.on('join_room', async ({ roomId, playerName, isTournament, isSpectator }: { roomId: string, playerName: string, isTournament?: boolean, isSpectator?: boolean }) => {
-    if (typeof roomId !== 'string' || roomId.trim().length === 0 || roomId.length > 20) {
+  socket.on('join_room', async ({ roomId: rawRoomId, playerName, isTournament, isSpectator }: { roomId: string, playerName: string, isTournament?: boolean, isSpectator?: boolean }) => {
+    if (typeof rawRoomId !== 'string' || rawRoomId.trim().length === 0 || rawRoomId.length > 20) {
       socket.emit('error', 'ID de sala inválido');
       return;
     }
@@ -1269,9 +1285,11 @@ io.on('connection', async (socket) => {
       return;
     }
 
+    const roomId = rawRoomId.trim().toUpperCase();
     let room = await roomStore.get(roomId);
+    const isTournamentRoom = Boolean(isTournament || room?.isTournament || roomId.startsWith('T'));
 
-    if ((isTournament || room?.isTournament) && !isSpectator) {
+    if (isTournamentRoom && !isSpectator) {
       const existingInRoom = room?.players.find(p => p.userId === userId);
       if (!existingInRoom) {
         const participantCheck = await verifyTournamentRoomParticipant(roomId, userId);
@@ -1283,7 +1301,7 @@ io.on('connection', async (socket) => {
     }
 
     if (!room) {
-      if (isTournament && !isSpectator) {
+      if (isTournamentRoom && !isSpectator) {
         const newRoom: Room = {
           engine: new DefaultGameEngine(),
           state: null,
@@ -1298,7 +1316,7 @@ io.on('connection', async (socket) => {
 
         socket.join(roomId);
         socketToRoomMap.set(socket.id, roomId);
-        socket.emit('room_created', { roomId, playerId: userId });
+        socket.emit('room_created', { roomId, playerId: userId, isTournament: true });
         console.log(`Sala de torneo ${roomId} creada automáticamente por ${playerName}`);
         startNoShowTimer(io, roomStore, roomId, userId, playerName);
         return;
@@ -1342,7 +1360,7 @@ io.on('connection', async (socket) => {
       existingPlayer.socketId = socket.id;
       socket.join(roomId);
       socketToRoomMap.set(socket.id, roomId);
-      socket.emit('room_joined', { roomId, playerId: existingPlayer.userId });
+      socket.emit('room_joined', { roomId, playerId: existingPlayer.userId, isTournament: Boolean(room.isTournament) });
 
       await persistRoom(roomId, room);
 
@@ -1403,7 +1421,7 @@ io.on('connection', async (socket) => {
     socketToRoomMap.set(socket.id, roomId);
 
     const mode = room.maxPlayers === 2 ? '1v1' : '2v2';
-    socket.emit('room_joined', { roomId, playerId: userId, betAmount: room.betAmount, mode });
+    socket.emit('room_joined', { roomId, playerId: userId, betAmount: room.betAmount, mode, isTournament: Boolean(room.isTournament) });
 
     io.to(roomId).emit('player_joined', {
       players: room.players.map(p => p.name),
@@ -1576,7 +1594,8 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('cancel_room', async ({ roomId, reason }: { roomId: string, reason?: string }) => {
-    const room = await roomStore.get(roomId);
+    const normalizedRoomId = typeof roomId === 'string' ? roomId.trim().toUpperCase() : '';
+    const room = await roomStore.get(normalizedRoomId);
     if (!room) return;
 
     const requesterIsParticipant = room.players.some((p) => p.userId === userId);
@@ -1590,7 +1609,24 @@ io.on('connection', async (socket) => {
       return;
     }
 
-    await closeRoom(roomId, reason || 'challenge_cancelled');
+    if (room.isTournament) {
+      room.players = room.players.filter((p) => p.userId !== userId);
+      socket.leave(normalizedRoomId);
+      if (socketToRoomMap.get(socket.id) === normalizedRoomId) {
+        socketToRoomMap.delete(socket.id);
+      }
+      await persistRoom(normalizedRoomId, room);
+      await handlePlayerLeftTournamentWait(io, roomStore, normalizedRoomId, userId);
+
+      if (room.players.length === 0) {
+        await closeRoom(normalizedRoomId, reason || 'tournament_wait_cancelled');
+      } else {
+        socket.emit('room_closed', { roomId: normalizedRoomId, reason: 'tournament_wait_cancelled' });
+      }
+      return;
+    }
+
+    await closeRoom(normalizedRoomId, reason || 'challenge_cancelled');
   });
 
   socket.on('join_matchmaking', async ({ playerName }: { playerName: string }) => {

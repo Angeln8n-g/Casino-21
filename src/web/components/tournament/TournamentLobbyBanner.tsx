@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Trophy, Zap, Calendar, CheckCircle2, Swords, ChevronRight, Coins, Sparkles } from 'lucide-react';
+import { Trophy, Zap, Calendar, CheckCircle2, Swords, ChevronRight, Coins, Sparkles, BellRing } from 'lucide-react';
 import { supabase } from '../../services/supabase';
 import { useAuth } from '../../hooks/useAuth';
 import { socketService } from '../../services/socket';
@@ -9,7 +9,12 @@ import {
   getRoundDisplayName,
   parseLegacyCoinPool,
 } from '../../../domain/tournament';
-import { checkInTournamentEvent, joinTournamentEvent } from '../../services/tournamentApi';
+import {
+  checkInTournamentEvent,
+  formatInviteDeliveryMessage,
+  inviteTournamentOpponentApi,
+  joinTournamentEvent,
+} from '../../services/tournamentApi';
 
 interface TournamentLobbyBannerProps {
   onOpenEvents?: (eventId?: string) => void;
@@ -22,6 +27,10 @@ interface ReadyMatchInfo {
   roundNumber: number;
   maxParticipants: number;
   gameRoomId: string;
+  opponentId: string;
+  opponentName: string;
+  waitingPlayerId?: string | null;
+  waitingSince?: string | null;
 }
 
 interface FeaturedEventRow {
@@ -54,6 +63,8 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
   const [featuredEvent, setFeaturedEvent] = useState<FeaturedEventRow | null>(null);
   const [enrolledIds, setEnrolledIds] = useState<Record<string, { checked_in: boolean }>>({});
   const [busyAction, setBusyAction] = useState(false);
+  const [notifyingRival, setNotifyingRival] = useState(false);
+  const [notifyCooldownEnd, setNotifyCooldownEnd] = useState(0);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -87,7 +98,7 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
         if (liveEventIds.length > 0) {
           const { data: myMatches } = await supabase
             .from('tournament_matches')
-            .select('id, event_id, round_number, series_game, status, winner_id, player1_id, player2_id, game_room_id')
+            .select('id, event_id, round_number, series_game, status, winner_id, player1_id, player2_id, game_room_id, waiting_player_id, waiting_since')
             .in('event_id', liveEventIds)
             .is('winner_id', null)
             .in('status', ['pending', 'ready', 'playing'])
@@ -101,6 +112,16 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
 
           if (playable) {
             const ev = validEvents.find((e) => e.id === playable.event_id);
+            const oppId = playable.player1_id === user.id ? playable.player2_id : playable.player1_id;
+            let oppName = 'Tu rival';
+            if (oppId) {
+              const { data: oppProf } = await supabase
+                .from('profiles')
+                .select('username')
+                .eq('id', oppId)
+                .maybeSingle();
+              if (oppProf?.username) oppName = oppProf.username;
+            }
             setReadyMatch({
               matchId: playable.id,
               eventId: playable.event_id,
@@ -108,6 +129,10 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
               roundNumber: playable.round_number,
               maxParticipants: ev?.max_participants || 8,
               gameRoomId: playable.game_room_id,
+              opponentId: oppId,
+              opponentName: oppName,
+              waitingPlayerId: playable.waiting_player_id,
+              waitingSince: playable.waiting_since,
             });
           } else {
             setReadyMatch(null);
@@ -166,6 +191,7 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
         socket.on('tournament_started', refresh);
         socket.on('tournament_ready', refresh);
         socket.on('tournament_checkin_open', refresh);
+        socket.on('tournament_opponent_waiting', refresh);
         socket.on('event_started', refresh);
         socket.on('event_completed', refresh);
         cleanupSocket = () => {
@@ -173,6 +199,7 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
           socket.off('tournament_started', refresh);
           socket.off('tournament_ready', refresh);
           socket.off('tournament_checkin_open', refresh);
+          socket.off('tournament_opponent_waiting', refresh);
           socket.off('event_started', refresh);
           socket.off('event_completed', refresh);
         };
@@ -186,14 +213,43 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
   }, [loadBannerState]);
 
   useEffect(() => {
-    if (!checkInEvent && (!featuredEvent || featuredEvent.tournament_format === 'sit_and_go')) return;
+    const needsTick =
+      notifyCooldownEnd > Date.now() ||
+      Boolean(checkInEvent) ||
+      Boolean(featuredEvent && featuredEvent.tournament_format !== 'sit_and_go');
+    if (!needsTick) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [checkInEvent, featuredEvent]);
+  }, [checkInEvent, featuredEvent, notifyCooldownEnd]);
 
   const showNotice = (type: 'ok' | 'err', text: string) => {
     setFeedback({ type, text });
-    window.setTimeout(() => setFeedback(null), 4500);
+    window.setTimeout(() => setFeedback(null), 5000);
+  };
+
+  const handleQuickNotifyRival = async () => {
+    if (!readyMatch || notifyingRival || notifyCooldownEnd > Date.now()) return;
+    setNotifyingRival(true);
+    try {
+      const res = await inviteTournamentOpponentApi({
+        matchId: readyMatch.matchId,
+        opponentId: readyMatch.opponentId,
+        roomId: readyMatch.gameRoomId,
+        eventTitle: readyMatch.eventTitle,
+        senderName: profile?.username,
+      });
+      if (res.success) {
+        setNotifyCooldownEnd(Date.now() + (res.retryAfterSeconds ?? 60) * 1000);
+        showNotice('ok', formatInviteDeliveryMessage(res));
+      } else {
+        if (res.retryAfterSeconds && res.retryAfterSeconds > 0) {
+          setNotifyCooldownEnd(Date.now() + res.retryAfterSeconds * 1000);
+        }
+        showNotice('err', res.error || 'No se pudo notificar al rival.');
+      }
+    } finally {
+      setNotifyingRival(false);
+    }
   };
 
   const handleQuickCheckIn = async (eventId: string) => {
@@ -262,9 +318,12 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
 
   // ── PRIORIDAD 1: Partida de torneo lista para jugar ─────────────────────────
   if (readyMatch) {
+    const isRivalWaiting = Boolean(readyMatch.waitingSince && readyMatch.waitingPlayerId === readyMatch.opponentId);
+    const cooldownSec = Math.max(0, Math.ceil((notifyCooldownEnd - nowMs) / 1000));
+
     return (
       <div className="relative overflow-hidden rounded-2xl border border-emerald-500/40 bg-slate-900/90 p-4 sm:p-5 shadow-[0_12px_32px_rgba(0,0,0,0.45)]">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start sm:items-center gap-3.5 min-w-0">
             <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0 text-emerald-300">
               <Swords className="w-5 h-5" />
@@ -273,22 +332,44 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  Tu Partida Está Lista
+                  {isRivalWaiting ? '¡Tu Rival Te Espera!' : 'Tu Partida Está Lista'}
                 </span>
                 <span className="text-xs font-bold text-slate-300">
-                  {getRoundDisplayName(readyMatch.roundNumber, readyMatch.maxParticipants)}
+                  {getRoundDisplayName(readyMatch.roundNumber)} · vs{' '}
+                  <span className="text-casino-gold">{readyMatch.opponentName}</span>
                 </span>
               </div>
               <h3 className="text-base sm:text-lg font-black text-white truncate mt-1">
                 {readyMatch.eventTitle}
               </h3>
               <p className="text-xs text-slate-300">
-                Ingresa ahora para evitar eliminación por Walkover (3 min de tolerancia).
+                {isRivalWaiting
+                  ? `⚠️ ${readyMatch.opponentName} ya entró a la mesa. ¡Ingresa ahora para evitar Walkover!`
+                  : 'Entra a la mesa o envía una notificación Push a tu rival para comenzar.'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={notifyingRival || cooldownSec > 0}
+              onClick={handleQuickNotifyRival}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider border transition-colors focus-visible:ring-2 focus-visible:ring-casino-gold focus-visible:outline-none ${
+                notifyingRival || cooldownSec > 0
+                  ? 'bg-slate-800 text-slate-300 border-white/10 cursor-not-allowed'
+                  : 'bg-casino-gold hover:bg-yellow-400 text-black border-casino-gold'
+              }`}
+            >
+              <BellRing className={`w-3.5 h-3.5 ${notifyingRival ? 'animate-bounce' : ''}`} />
+              <span>
+                {notifyingRival
+                  ? 'Enviando...'
+                  : cooldownSec > 0
+                  ? `Push (${cooldownSec}s)`
+                  : 'Avisar Rival'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => onOpenEvents?.(readyMatch.eventId)}
@@ -315,6 +396,11 @@ export const TournamentLobbyBanner: React.FC<TournamentLobbyBannerProps> = ({ on
             </button>
           </div>
         </div>
+        {feedback && (
+          <p className={`mt-2.5 text-xs font-bold ${feedback.type === 'ok' ? 'text-emerald-300' : 'text-rose-300'}`}>
+            {feedback.text}
+          </p>
+        )}
       </div>
     );
   }

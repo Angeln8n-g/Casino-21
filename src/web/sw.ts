@@ -130,19 +130,23 @@ self.addEventListener('push', (event) => {
         self.registration.showNotification(data.title || '🏆 ¡Torneo Iniciado!', options)
       );
     } else if (data.type === 'tournament_match_invite') {
-      const matchData = data.data;
+      const matchData = data.data || {};
+      const actions: Array<{ action: string; title: string }> = [
+        { action: 'join_match', title: '⚔️ Entrar a Jugar' }
+      ];
+      if (matchData.eventId) {
+        actions.push({ action: 'open_tournament', title: '🏆 Ver Llave' });
+      }
       const options: NotificationOptions = {
         body: data.body || '¡Tu rival te espera en el torneo!',
         icon: '/icons/icon-192x192.png',
         badge: '/icons/icon-96x96.png',
-        tag: `tournament-match-${matchData.roomId || Date.now()}`,
+        tag: `tournament-match-${matchData.matchId || matchData.roomId || Date.now()}`,
         renotify: true,
         requireInteraction: true,
-        vibrate: [200, 100, 200],
+        vibrate: [250, 100, 250, 100, 250],
         data: { ...matchData, pushType: 'tournament_match_invite' },
-        actions: [
-          { action: 'join_match', title: '⚔️ Jugar' }
-        ]
+        actions
       };
 
       event.waitUntil(
@@ -154,6 +158,20 @@ self.addEventListener('push', (event) => {
   }
 });
 
+function openOrFocusAppUrl(relativeUrl: string) {
+  const fullUrl = new URL(relativeUrl, self.location.origin).href;
+  return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+    for (const client of clientList) {
+      if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+        return client.navigate(fullUrl).then((c) => c?.focus());
+      }
+    }
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(fullUrl);
+    }
+  });
+}
+
 // ── Evento Click en Notificación: Rutas y Acciones ────────────────────────────
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
@@ -164,43 +182,23 @@ self.addEventListener('notificationclick', (event) => {
   const pushType = notifData.pushType;
 
   // ── Notificaciones de Torneo ──
-  if (pushType === 'tournament_start') {
-    // Abrir la app en la pestaña de eventos
-    const url = '/?openTab=events';
-    const fullUrl = new URL(url, self.location.origin).href;
-
-    const clickPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          return client.navigate(fullUrl).then((c) => c?.focus());
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(fullUrl);
-      }
-    });
-
-    event.waitUntil(clickPromise);
+  if (event.action === 'open_tournament' || pushType === 'tournament_start') {
+    const eventParam = notifData.eventId ? `&eventId=${encodeURIComponent(String(notifData.eventId))}` : '';
+    event.waitUntil(openOrFocusAppUrl(`/?openTab=events${eventParam}`));
     return;
   }
 
   if (pushType === 'tournament_match_invite' || event.action === 'join_match') {
-    const { roomId } = notifData;
-    const url = `/?joinInviteRoomId=${roomId}&isTournament=true`;
-    const fullUrl = new URL(url, self.location.origin).href;
-
-    const clickPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          return client.navigate(fullUrl).then((c) => c?.focus());
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(fullUrl);
-      }
-    });
-
-    event.waitUntil(clickPromise);
+    const { roomId, eventId } = notifData;
+    if (roomId) {
+      const eventParam = eventId ? `&eventId=${encodeURIComponent(String(eventId))}` : '';
+      event.waitUntil(
+        openOrFocusAppUrl(`/?joinInviteRoomId=${encodeURIComponent(String(roomId))}&isTournament=true${eventParam}`)
+      );
+    } else {
+      const eventParam = eventId ? `&eventId=${encodeURIComponent(String(eventId))}` : '';
+      event.waitUntil(openOrFocusAppUrl(`/?openTab=events${eventParam}`));
+    }
     return;
   }
 
@@ -210,36 +208,12 @@ self.addEventListener('notificationclick', (event) => {
     pushType === 'friend_request' ||
     event.action === 'view_social'
   ) {
-    const fullUrl = new URL('/?openSocial=friends', self.location.origin).href;
-    const clickPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          return client.navigate(fullUrl).then((c) => c?.focus());
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(fullUrl);
-      }
-    });
-
-    event.waitUntil(clickPromise);
+    event.waitUntil(openOrFocusAppUrl('/?openSocial=friends'));
     return;
   }
 
   if (pushType === 'challenge_response') {
-    const fullUrl = new URL('/', self.location.origin).href;
-    const clickPromise = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          return client.navigate(fullUrl).then((c) => c?.focus());
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(fullUrl);
-      }
-    });
-
-    event.waitUntil(clickPromise);
+    event.waitUntil(openOrFocusAppUrl('/'));
     return;
   }
 

@@ -17,9 +17,12 @@ import {
 import {
   checkInTournamentEvent,
   claimTournamentWalkoverApi,
+  formatInviteDeliveryMessage,
+  getTournamentMatchContextApi,
   inviteTournamentOpponentApi,
   joinTournamentEvent,
   leaveTournamentEvent,
+  TournamentMatchContext,
 } from '../services/tournamentApi';
 import { TournamentMatch } from './TournamentBracket';
 import { TournamentView } from './tournament/TournamentView';
@@ -195,6 +198,12 @@ function EventCard({
               {isSitAndGo ? '✓ Inscrito' : isCheckedIn ? '✓ Check-in Listo' : '⏳ Inscrito'}
             </span>
           )}
+
+          {isEnrolled && event.status === 'live' && (
+            <span className="text-[10px] px-2.5 py-0.5 rounded-full font-black uppercase tracking-wider border bg-emerald-500/20 text-emerald-300 border-emerald-400/35">
+              ⚡ Compitiendo
+            </span>
+          )}
         </div>
 
         <div>
@@ -350,7 +359,7 @@ export function EventsPage() {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [toastNotice, setToastNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const { isSupported, isSubscribed, subscribeToPush } = usePushNotifications();
+  const { isSupported, isSubscribed, isLoading: isPushLoading, subscribeToPush } = usePushNotifications();
   const [pushPromptModalOpen, setPushPromptModalOpen] = useState(false);
   const pushPromptModalRef = useFocusTrap({
     isOpen: pushPromptModalOpen,
@@ -366,7 +375,10 @@ export function EventsPage() {
   const [selectedRules, setSelectedRules] = useState({ title: '', content: '' });
 
   const [selectedTournament, setSelectedTournament] = useState('');
+  const [selectedEventFallback, setSelectedEventFallback] = useState<EventData | null>(null);
   const [tournamentMatches, setTournamentMatches] = useState<TournamentMatch[]>([]);
+  const [selectedMatchContext, setSelectedMatchContext] = useState<TournamentMatchContext | null>(null);
+  const [invitingMatchId, setInvitingMatchId] = useState<string | null>(null);
   const [matchesLoading, setMatchesLoading] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [bracketChannel, setBracketChannel] = useState<any>(null);
@@ -487,8 +499,31 @@ export function EventsPage() {
     setTournamentMatches(mappedMatches);
   }, []);
 
+  const loadMatchContext = useCallback(
+    async (eventId: string) => {
+      if (!user?.id || !eventId) {
+        setSelectedMatchContext(null);
+        return;
+      }
+      const res = await getTournamentMatchContextApi({ eventId });
+      if (res.success) {
+        setSelectedMatchContext(res.match);
+        if (res.match && res.match.inviteCooldownSeconds > 0) {
+          const targetEnd = Date.now() + res.match.inviteCooldownSeconds * 1000;
+          setInviteCooldowns((prev) => ({
+            ...prev,
+            [res.match!.matchId]: Math.max(prev[res.match!.matchId] || 0, targetEnd),
+          }));
+        }
+      }
+    },
+    [user?.id]
+  );
+
   const closeBracketModal = useCallback(() => {
     setSelectedTournament('');
+    setSelectedEventFallback(null);
+    setSelectedMatchContext(null);
     stopLoop('event-bracket-audio');
     if (bracketChannel) {
       supabase.removeChannel(bracketChannel);
@@ -502,13 +537,15 @@ export function EventsPage() {
         supabase.removeChannel(bracketChannel);
       }
       setSelectedTournament(event.id);
+      setSelectedEventFallback(event);
+      setSelectedMatchContext(null);
       setMatchesLoading(true);
 
       if (event.audio_url) {
         startUrlLoop('event-bracket-audio', event.audio_url);
       }
 
-      await fetchBracketData(event.id);
+      await Promise.all([fetchBracketData(event.id), loadMatchContext(event.id)]);
       setMatchesLoading(false);
 
       const channel = supabase
@@ -523,14 +560,23 @@ export function EventsPage() {
           },
           () => {
             fetchBracketData(event.id);
+            loadMatchContext(event.id);
           }
         )
         .subscribe();
 
       setBracketChannel(channel);
     },
-    [bracketChannel, fetchBracketData, startUrlLoop]
+    [bracketChannel, fetchBracketData, loadMatchContext, startUrlLoop]
   );
+
+  useEffect(() => {
+    if (!selectedTournament || !user?.id) return;
+    const poll = window.setInterval(() => {
+      loadMatchContext(selectedTournament);
+    }, 15_000);
+    return () => window.clearInterval(poll);
+  }, [selectedTournament, user?.id, loadMatchContext]);
 
   const loadEventsAndEntries = useCallback(async () => {
     try {
@@ -624,11 +670,13 @@ export function EventsPage() {
   useEffect(() => {
     const handleRefresh = () => {
       loadEventsAndEntries();
-      if (selectedTournament) fetchBracketData(selectedTournament);
+      if (selectedTournament) {
+        fetchBracketData(selectedTournament);
+        loadMatchContext(selectedTournament);
+      }
     };
 
-    const handleOpenBracketEvent = (e: Event) => {
-      const targetId = (e as CustomEvent)?.detail?.eventId;
+    const openTournamentById = (targetId: string) => {
       if (!targetId) return;
       const found = events.find((ev) => ev.id === targetId);
       if (found) {
@@ -645,6 +693,25 @@ export function EventsPage() {
       }
     };
 
+    const handleOpenBracketEvent = (e: Event) => {
+      const targetId = (e as CustomEvent)?.detail?.eventId;
+      if (targetId) {
+        try {
+          sessionStorage.removeItem('casino21_open_tournament_id');
+        } catch {}
+        openTournamentById(targetId);
+      }
+    };
+
+    // Consumir deep-link pendiente (ej. al venir desde notificación Push o campana)
+    try {
+      const pendingEventId = sessionStorage.getItem('casino21_open_tournament_id');
+      if (pendingEventId) {
+        sessionStorage.removeItem('casino21_open_tournament_id');
+        openTournamentById(pendingEventId);
+      }
+    } catch {}
+
     window.addEventListener('tournament_Refresh', handleRefresh);
     window.addEventListener('open_tournament_bracket', handleOpenBracketEvent);
 
@@ -657,12 +724,14 @@ export function EventsPage() {
         socket.on('event_completed', handleRefresh);
         socket.on('tournament_started', handleRefresh);
         socket.on('tournament_checkin_open', handleRefresh);
+        socket.on('tournament_opponent_waiting', handleRefresh);
         cleanupSocket = () => {
           socket.off('tournament_list_updated', handleRefresh);
           socket.off('event_started', handleRefresh);
           socket.off('event_completed', handleRefresh);
           socket.off('tournament_started', handleRefresh);
           socket.off('tournament_checkin_open', handleRefresh);
+          socket.off('tournament_opponent_waiting', handleRefresh);
         };
       })
       .catch(() => {});
@@ -672,28 +741,45 @@ export function EventsPage() {
       window.removeEventListener('open_tournament_bracket', handleOpenBracketEvent);
       cleanupSocket?.();
     };
-  }, [events, fetchBracketData, handleViewBracket, loadEventsAndEntries, selectedTournament]);
+  }, [events, fetchBracketData, handleViewBracket, loadEventsAndEntries, loadMatchContext, selectedTournament]);
 
   const handleInviteOpponent = async (opponentId: string, match: TournamentMatch) => {
-    if (!user || !match.game_room_id) return;
+    if (!user || !match.game_room_id || invitingMatchId) return;
     const currentCooldown = inviteCooldowns[match.id];
     if (currentCooldown && currentCooldown > Date.now()) return;
 
-    const res = await inviteTournamentOpponentApi({
-      opponentId,
-      roomId: match.game_room_id,
-      eventTitle: events.find((e) => e.id === selectedTournament)?.title || 'Torneo',
-      senderName: profile?.username,
-    });
+    setInvitingMatchId(match.id);
+    try {
+      const eventObj = events.find((e) => e.id === selectedTournament) || selectedEventFallback;
+      const res = await inviteTournamentOpponentApi({
+        matchId: match.id,
+        opponentId,
+        roomId: match.game_room_id,
+        eventTitle: eventObj?.title || 'Torneo',
+        senderName: profile?.username,
+      });
 
-    if (res.success) {
-      showToast('ok', '🔔 Aviso enviado a tu rival exitosamente.');
-      setInviteCooldowns((prev) => ({
-        ...prev,
-        [match.id]: Date.now() + 60_000,
-      }));
-    } else {
-      showToast('err', res.error || 'No se pudo enviar el aviso.');
+      if (res.success) {
+        showToast('ok', formatInviteDeliveryMessage(res));
+        const cooldownSec = res.retryAfterSeconds ?? 60;
+        setInviteCooldowns((prev) => ({
+          ...prev,
+          [match.id]: Date.now() + cooldownSec * 1000,
+        }));
+        if (selectedTournament) {
+          loadMatchContext(selectedTournament);
+        }
+      } else {
+        if (res.retryAfterSeconds && res.retryAfterSeconds > 0) {
+          setInviteCooldowns((prev) => ({
+            ...prev,
+            [match.id]: Date.now() + res.retryAfterSeconds! * 1000,
+          }));
+        }
+        showToast('err', res.error || 'No se pudo enviar el aviso.');
+      }
+    } finally {
+      setInvitingMatchId(null);
     }
   };
 
@@ -908,18 +994,27 @@ export function EventsPage() {
   }
 
   if (selectedTournament) {
-    const eventObj = events.find((e) => e.id === selectedTournament);
+    const eventObj = events.find((e) => e.id === selectedTournament) || selectedEventFallback || undefined;
     return (
       <div className="space-y-4">
         {toastNotice && (
           <div
-            className={`px-4 py-3 rounded-xl border text-xs font-bold ${
+            role="status"
+            className={`fixed bottom-5 right-5 left-5 sm:left-auto z-[70] max-w-md px-4 py-3 rounded-2xl border text-xs sm:text-sm font-bold shadow-2xl backdrop-blur-md flex items-center justify-between gap-3 animate-slide-up ${
               toastNotice.type === 'ok'
-                ? 'bg-slate-900 border-emerald-400/40 text-emerald-300'
-                : 'bg-slate-900 border-rose-500/40 text-rose-300'
+                ? 'bg-slate-900/95 border-emerald-400/50 text-emerald-200'
+                : 'bg-slate-900/95 border-rose-500/50 text-rose-200'
             }`}
           >
-            {toastNotice.text}
+            <span>{toastNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setToastNotice(null)}
+              className="text-slate-300 hover:text-white px-1.5 shrink-0"
+              aria-label="Cerrar aviso"
+            >
+              ✕
+            </button>
           </div>
         )}
         <TournamentView
@@ -930,6 +1025,12 @@ export function EventsPage() {
           currentUserId={user?.id}
           isAdmin={profile?.role === 'admin' || Boolean(profile?.is_admin)}
           inviteCooldowns={inviteCooldowns}
+          invitingMatchId={invitingMatchId}
+          matchContext={selectedMatchContext}
+          isPushSupported={isSupported}
+          isPushSubscribed={isSubscribed}
+          isPushLoading={isPushLoading}
+          onSubscribePush={subscribeToPush}
           onJoinMatch={handleJoinMatch}
           onInviteOpponent={handleInviteOpponent}
           onClaimWalkover={handleClaimWalkover}
@@ -1274,11 +1375,11 @@ export function EventsPage() {
             </div>
 
             <h2 id="push-prompt-title" className="text-xl font-black text-white mb-2">
-              ¿Activar avisos de partida?
+              ¿Activar notificaciones Push?
             </h2>
 
             <p className="text-slate-300 font-medium mb-6 text-xs leading-relaxed">
-              Te avisaremos en el instante exacto en que se abra el Check-in o comience tu llave para que nunca pierdas por Walkover.
+              Te avisaremos al instante cuando abra el Check-in, comience tu llave o tu rival te envíe una notificación Push para jugar, así nunca perderás por Walkover.
             </p>
 
             <div className="flex flex-col gap-2.5">

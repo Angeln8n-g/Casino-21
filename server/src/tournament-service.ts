@@ -2,15 +2,17 @@ import crypto from 'crypto';
 import { Server } from 'socket.io';
 import { supabase } from './supabase';
 import { RoomStore } from './room-store';
-import { sendPushToUser } from './web-push';
+import { sendPushToUser, getUserPushSubscriptionCount } from './web-push';
 import {
   CASH_PRIZES_ENABLED,
   buildSeededBracketPlan,
+  getRoundDisplayName,
   parseLegacyCoinPool,
   SeedCandidate,
 } from './domain/tournament';
 
 export const NO_SHOW_TIMEOUT_MS = 180_000; // 3 minutos de tolerancia para presentarse
+export const INVITE_OPPONENT_COOLDOWN_MS = 60_000; // 60 segundos entre avisos push al mismo rival
 
 interface ActiveWaitEntry {
   timer: NodeJS.Timeout;
@@ -19,6 +21,439 @@ interface ActiveWaitEntry {
 
 const activeWaitTimers = new Map<string, ActiveWaitEntry>();
 const startingEventsLock = new Set<string>();
+const opponentInviteCooldowns = new Map<string, number>();
+
+function getInviteCooldownKey(matchId: string, senderId: string): string {
+  return `${matchId}:${senderId}`;
+}
+
+export function getTournamentInviteCooldownRemaining(matchId: string, senderId: string): number {
+  const key = getInviteCooldownKey(matchId, senderId);
+  const expiresAt = opponentInviteCooldowns.get(key);
+  if (!expiresAt) return 0;
+  const remainingMs = expiresAt - Date.now();
+  if (remainingMs <= 0) {
+    opponentInviteCooldowns.delete(key);
+    return 0;
+  }
+  return Math.ceil(remainingMs / 1000);
+}
+
+function markTournamentInviteSent(matchId: string, senderId: string): void {
+  const key = getInviteCooldownKey(matchId, senderId);
+  opponentInviteCooldowns.set(key, Date.now() + INVITE_OPPONENT_COOLDOWN_MS);
+  // Limpieza oportunista si el mapa crece mucho
+  if (opponentInviteCooldowns.size > 500) {
+    const now = Date.now();
+    for (const [k, exp] of opponentInviteCooldowns.entries()) {
+      if (exp <= now) opponentInviteCooldowns.delete(k);
+    }
+  }
+}
+
+async function createTournamentDbNotification(
+  playerId: string,
+  preferredType: string,
+  content: string,
+  metadata: Record<string, unknown>
+): Promise<boolean> {
+  const { error } = await supabase.rpc('create_notification', {
+    p_player_id: playerId,
+    p_type: preferredType,
+    p_content: content,
+    p_metadata: metadata,
+  });
+
+  if (!error) return true;
+
+  // Fallback seguro a 'round_ready' si la migración SQL aún no ha sido aplicada
+  if (preferredType !== 'round_ready') {
+    const { error: fallbackError } = await supabase.rpc('create_notification', {
+      p_player_id: playerId,
+      p_type: 'round_ready',
+      p_content: content,
+      p_metadata: metadata,
+    });
+    if (!fallbackError) return true;
+    console.error(`[Torneo Notif] Fallback create_notification falló para ${playerId}:`, fallbackError.message);
+    return false;
+  }
+
+  console.error(`[Torneo Notif] create_notification falló para ${playerId}:`, error.message);
+  return false;
+}
+
+export interface TournamentOpponentNotifyResult {
+  success: boolean;
+  statusCode: number;
+  error?: string;
+  retryAfterSeconds?: number;
+  matchId?: string;
+  eventId?: string;
+  eventTitle?: string;
+  roundName?: string;
+  roomId?: string;
+  opponentId?: string;
+  opponentName?: string;
+  delivered?: {
+    pushSent: number;
+    pushSubscriptions: number;
+    socketOnline: boolean;
+    inAppSaved: boolean;
+    vapidConfigured: boolean;
+  };
+}
+
+/**
+ * Permite a un participante inscrito notificar a su rival asignado en un cruce activo de torneo
+ * mediante Notificación Push (Web Push), alerta en tiempo real por Socket.io y notificación en bandeja.
+ */
+export async function notifyTournamentOpponent(
+  io: Server,
+  roomStore: RoomStore,
+  connectedUsers: Map<string, Set<string>>,
+  params: {
+    requesterId: string;
+    matchId?: string;
+    roomId?: string;
+    opponentId?: string;
+    customMessage?: string;
+  }
+): Promise<TournamentOpponentNotifyResult> {
+  const { requesterId, matchId, roomId, opponentId: requestedOpponentId, customMessage } = params;
+  if (!requesterId) {
+    return { success: false, statusCode: 401, error: 'Usuario no autenticado.' };
+  }
+  if (!matchId && !roomId) {
+    return { success: false, statusCode: 400, error: 'Se requiere matchId o roomId para notificar al rival.' };
+  }
+
+  // 1. Buscar el encuentro real en BD (fuente de verdad)
+  let query = supabase
+    .from('tournament_matches')
+    .select(
+      'id, event_id, round_number, match_order, status, winner_id, player1_id, player2_id, game_room_id, best_of, series_game, waiting_player_id, waiting_since'
+    );
+
+  if (matchId) {
+    query = query.eq('id', matchId);
+  } else if (roomId) {
+    query = query.eq('game_room_id', roomId.trim().toUpperCase());
+  }
+
+  const { data: match, error: matchErr } = await query.maybeSingle();
+  if (matchErr || !match) {
+    return { success: false, statusCode: 404, error: 'No se encontró el cruce de torneo solicitado.' };
+  }
+
+  if (match.status === 'completed' || match.winner_id) {
+    return { success: false, statusCode: 400, error: 'Este cruce de torneo ya finalizó.' };
+  }
+
+  // 2. Verificar que el solicitante sea realmente uno de los dos jugadores del cruce
+  if (match.player1_id !== requesterId && match.player2_id !== requesterId) {
+    return {
+      success: false,
+      statusCode: 403,
+      error: 'Solo los participantes asignados a este cruce pueden notificar a su rival.',
+    };
+  }
+
+  const derivedOpponentId = match.player1_id === requesterId ? match.player2_id : match.player1_id;
+  if (!derivedOpponentId) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'Tu rival aún no está definido en la llave.',
+    };
+  }
+
+  if (requestedOpponentId && requestedOpponentId !== derivedOpponentId) {
+    return {
+      success: false,
+      statusCode: 403,
+      error: 'El jugador indicado no coincide con tu rival asignado en este cruce.',
+    };
+  }
+
+  if (!match.game_room_id) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'La sala de este partido aún no ha sido asignada.',
+    };
+  }
+
+  // Verificar que el encuentro no esté ya en juego
+  const activeRoom = await roomStore.get(match.game_room_id);
+  if (match.status === 'playing' || activeRoom?.state) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'La partida ya está en curso en la mesa.',
+    };
+  }
+
+  // 3. Cooldown en servidor (60s) para evitar spam de push
+  const cooldownLeft = getTournamentInviteCooldownRemaining(match.id, requesterId);
+  if (cooldownLeft > 0) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: `Espera ${cooldownLeft}s antes de enviar otro aviso push a tu rival.`,
+      retryAfterSeconds: cooldownLeft,
+    };
+  }
+
+  // 4. Obtener datos reales del torneo y perfiles
+  const [{ data: eventData }, { data: profilesData }] = await Promise.all([
+    supabase
+      .from('events')
+      .select('id, title, status, max_participants')
+      .eq('id', match.event_id)
+      .maybeSingle(),
+    supabase
+      .from('profiles')
+      .select('id, username')
+      .in('id', [requesterId, derivedOpponentId]),
+  ]);
+
+  if (eventData && eventData.status === 'completed') {
+    return { success: false, statusCode: 400, error: 'Este torneo ya ha finalizado.' };
+  }
+
+  const profileMap: Record<string, string> = {};
+  for (const p of profilesData || []) {
+    if (p?.id && p?.username) profileMap[p.id] = p.username;
+  }
+
+  const senderName = profileMap[requesterId] || 'Tu rival';
+  const opponentName = profileMap[derivedOpponentId] || 'Tu rival';
+  const eventTitle = eventData?.title || 'Torneo Kasino21';
+  const roundName = getRoundDisplayName(match.round_number);
+  const seriesSuffix =
+    (match.best_of ?? 1) > 1 ? ` (Juego ${match.series_game || 1}/${match.best_of})` : '';
+
+  const isSenderWaitingInRoom = Boolean(
+    activeRoom?.players.some((p) => p.userId === requesterId) ||
+      match.waiting_player_id === requesterId
+  );
+
+  const sanitizedCustomMessage =
+    typeof customMessage === 'string'
+      ? customMessage.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120)
+      : '';
+
+  const title = isSenderWaitingInRoom
+    ? `⚔️ ¡${senderName} te espera en la mesa!`
+    : `🔔 ¡${senderName} te llama a jugar!`;
+
+  const body = sanitizedCustomMessage
+    ? `${senderName} (${roundName}${seriesSuffix} · ${eventTitle}): "${sanitizedCustomMessage}"`
+    : isSenderWaitingInRoom
+    ? `${senderName} ya está dentro de la mesa de ${roundName}${seriesSuffix} en "${eventTitle}". ¡Entra ahora para jugar!`
+    : `${senderName} está listo para disputar ${roundName}${seriesSuffix} en "${eventTitle}". ¡Entra a la mesa!`;
+
+  // 5. Triple entrega: Push SIEMPRE + Socket en vivo (si online) + Bandeja BD
+  const opponentSockets = connectedUsers.get(derivedOpponentId);
+  const isOpponentOnline = Boolean(opponentSockets && opponentSockets.size > 0);
+
+  const socketPayload = {
+    roomId: match.game_room_id,
+    eventId: match.event_id,
+    matchId: match.id,
+    eventTitle,
+    roundName: `${roundName}${seriesSuffix}`,
+    senderId: requesterId,
+    senderName,
+    message: body,
+    isSenderWaiting: isSenderWaitingInRoom,
+    waitingSince: match.waiting_since || null,
+    timeoutSeconds: Math.floor(NO_SHOW_TIMEOUT_MS / 1000),
+  };
+
+  if (isOpponentOnline) {
+    io.to(`user:${derivedOpponentId}`).emit('tournament_invite', socketPayload);
+  }
+
+  const [pushResult, inAppSaved] = await Promise.all([
+    sendPushToUser(derivedOpponentId, {
+      type: 'tournament_match_invite',
+      title,
+      body,
+      data: {
+        roomId: match.game_room_id,
+        eventId: match.event_id,
+        matchId: match.id,
+        eventTitle,
+        roundName: `${roundName}${seriesSuffix}`,
+        senderId: requesterId,
+        senderName,
+        waitingSince: match.waiting_since || undefined,
+        timeoutSeconds: Math.floor(NO_SHOW_TIMEOUT_MS / 1000),
+        isTournament: true,
+      },
+    }),
+    createTournamentDbNotification(derivedOpponentId, 'tournament_match_invite', body, {
+      roomId: match.game_room_id,
+      eventId: match.event_id,
+      matchId: match.id,
+      eventTitle,
+      roundName: `${roundName}${seriesSuffix}`,
+      senderId: requesterId,
+      senderName,
+      isSenderWaiting: isSenderWaitingInRoom,
+      isTournament: true,
+    }),
+  ]);
+
+  markTournamentInviteSent(match.id, requesterId);
+
+  console.log(
+    `[Torneo Push] ${senderName} notificó a ${opponentName} (match ${match.id}, sala ${match.game_room_id}): pushSent=${pushResult.sent}/${pushResult.totalSubscriptions}, online=${isOpponentOnline}, inApp=${inAppSaved}`
+  );
+
+  return {
+    success: true,
+    statusCode: 200,
+    matchId: match.id,
+    eventId: match.event_id,
+    eventTitle,
+    roundName: `${roundName}${seriesSuffix}`,
+    roomId: match.game_room_id,
+    opponentId: derivedOpponentId,
+    opponentName,
+    retryAfterSeconds: Math.ceil(INVITE_OPPONENT_COOLDOWN_MS / 1000),
+    delivered: {
+      pushSent: pushResult.sent,
+      pushSubscriptions: pushResult.totalSubscriptions,
+      socketOnline: isOpponentOnline,
+      inAppSaved,
+      vapidConfigured: pushResult.vapidConfigured,
+    },
+  };
+}
+
+export interface TournamentMatchContextInfo {
+  matchId: string;
+  eventId: string;
+  eventTitle: string;
+  roundNumber: number;
+  roundName: string;
+  maxParticipants: number;
+  roomId: string | null;
+  status: string;
+  bestOf: number;
+  seriesGame: number;
+  waitingPlayerId: string | null;
+  waitingSince: string | null;
+  timeoutSeconds: number;
+  inviteCooldownSeconds: number;
+  opponent: {
+    id: string;
+    username: string;
+    avatar: string | null;
+    isOnline: boolean;
+    hasPushEnabled: boolean;
+    pushSubscriptionsCount: number;
+  } | null;
+}
+
+/**
+ * Devuelve el contexto del cruce activo de un participante (para el cuadro, banner del lobby
+ * o sala de espera de torneo), incluyendo si su rival está en línea, si tiene Push activo
+ * y el cooldown restante en servidor.
+ */
+export async function getTournamentMatchContext(
+  connectedUsers: Map<string, Set<string>>,
+  userId: string,
+  query: { eventId?: string; roomId?: string; matchId?: string }
+): Promise<TournamentMatchContextInfo | null> {
+  if (!userId) return null;
+
+  let dbQuery = supabase
+    .from('tournament_matches')
+    .select(
+      'id, event_id, round_number, match_order, status, winner_id, player1_id, player2_id, game_room_id, best_of, series_game, waiting_player_id, waiting_since'
+    )
+    .or(`player1_id.eq.${userId},player2_id.eq.${userId}`);
+
+  if (query.matchId) {
+    dbQuery = dbQuery.eq('id', query.matchId);
+  } else if (query.roomId) {
+    dbQuery = dbQuery.eq('game_room_id', query.roomId.trim().toUpperCase());
+  } else if (query.eventId) {
+    dbQuery = dbQuery
+      .eq('event_id', query.eventId)
+      .is('winner_id', null)
+      .neq('status', 'completed')
+      .order('round_number', { ascending: true })
+      .order('series_game', { ascending: true });
+  } else {
+    return null;
+  }
+
+  const { data: rows, error } = await dbQuery.limit(5);
+  if (error || !rows || rows.length === 0) return null;
+
+  const match =
+    rows.find((r) => r.status !== 'completed' && !r.winner_id && r.player1_id && r.player2_id) ||
+    rows.find((r) => r.status !== 'completed' && !r.winner_id) ||
+    rows[0];
+
+  if (!match) return null;
+
+  const opponentId = match.player1_id === userId ? match.player2_id : match.player1_id;
+
+  const [{ data: eventData }, opponentProfileRes, pushCount] = await Promise.all([
+    supabase
+      .from('events')
+      .select('id, title, max_participants')
+      .eq('id', match.event_id)
+      .maybeSingle(),
+    opponentId
+      ? supabase
+          .from('profiles')
+          .select('id, username, avatar_url, equipped_avatar')
+          .eq('id', opponentId)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    opponentId ? getUserPushSubscriptionCount(opponentId) : Promise.resolve(0),
+  ]);
+
+  const isOpponentOnline = Boolean(
+    opponentId && connectedUsers.has(opponentId) && (connectedUsers.get(opponentId)?.size || 0) > 0
+  );
+
+  const oppProfile = opponentProfileRes?.data;
+
+  return {
+    matchId: match.id,
+    eventId: match.event_id,
+    eventTitle: eventData?.title || 'Torneo Kasino21',
+    roundNumber: match.round_number,
+    roundName: getRoundDisplayName(match.round_number),
+    maxParticipants: eventData?.max_participants || 8,
+    roomId: match.game_room_id || null,
+    status: match.status,
+    bestOf: match.best_of || 1,
+    seriesGame: match.series_game || 1,
+    waitingPlayerId: match.waiting_player_id || null,
+    waitingSince: match.waiting_since || null,
+    timeoutSeconds: Math.floor(NO_SHOW_TIMEOUT_MS / 1000),
+    inviteCooldownSeconds: getTournamentInviteCooldownRemaining(match.id, userId),
+    opponent: opponentId
+      ? {
+          id: opponentId,
+          username: oppProfile?.username || 'Rival',
+          avatar: oppProfile?.equipped_avatar || oppProfile?.avatar_url || null,
+          isOnline: isOpponentOnline,
+          hasPushEnabled: pushCount > 0,
+          pushSubscriptionsCount: pushCount,
+        }
+      : null,
+  };
+}
 
 function generateTournamentRoomId(): string {
   return 'T' + crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 7);
@@ -477,7 +912,7 @@ export async function startNoShowTimer(
 
   const { data: matchData } = await supabase
     .from('tournament_matches')
-    .select('id, event_id, player1_id, player2_id, status')
+    .select('id, event_id, round_number, best_of, series_game, player1_id, player2_id, status')
     .eq('game_room_id', gameRoomId)
     .maybeSingle();
 
@@ -486,7 +921,20 @@ export async function startNoShowTimer(
   const opponentId = matchData.player1_id === waitingPlayerId ? matchData.player2_id : matchData.player1_id;
   if (!opponentId) return;
 
+  const { data: eventInfo } = await supabase
+    .from('events')
+    .select('title')
+    .eq('id', matchData.event_id)
+    .maybeSingle();
+
+  const eventTitle = eventInfo?.title || 'Torneo Kasino21';
+  const roundName = getRoundDisplayName(matchData.round_number);
+  const seriesSuffix =
+    (matchData.best_of ?? 1) > 1 ? ` (Juego ${matchData.series_game || 1}/${matchData.best_of})` : '';
+  const roundLabel = `${roundName}${seriesSuffix}`;
+
   const waitingSinceIso = new Date().toISOString();
+  const timeoutSeconds = Math.floor(NO_SHOW_TIMEOUT_MS / 1000);
 
   await supabase
     .from('tournament_matches')
@@ -499,24 +947,49 @@ export async function startNoShowTimer(
 
   console.log(`[Torneo No-Show] Temporizador iniciado para sala ${gameRoomId} (${waitingPlayerName} esperando a ${opponentId})`);
 
+  const waitBody = `¡${waitingPlayerName} ya está en la mesa de ${roundLabel} en "${eventTitle}"! Tienes 3 minutos para entrar o perderás por incomparecencia.`;
+
   io.to(`user:${opponentId}`).emit('tournament_opponent_waiting', {
     roomId: gameRoomId,
     eventId: matchData.event_id,
+    eventTitle,
+    matchId: matchData.id,
+    roundName: roundLabel,
+    waitingPlayerId,
     waitingPlayerName,
     waitingSince: waitingSinceIso,
-    timeoutSeconds: Math.floor(NO_SHOW_TIMEOUT_MS / 1000),
+    timeoutSeconds,
   });
 
   sendPushToUser(opponentId, {
     type: 'tournament_match_invite',
-    title: '⚔️ ¡Tu rival te está esperando!',
-    body: `¡${waitingPlayerName} ya está en la mesa de torneo! Tienes 3 minutos para entrar o perderás por incomparecencia.`,
+    title: `⚔️ ¡${waitingPlayerName} te espera en la mesa!`,
+    body: waitBody,
     data: {
       roomId: gameRoomId,
       eventId: matchData.event_id,
+      eventTitle,
+      matchId: matchData.id,
+      roundName: roundLabel,
+      senderId: waitingPlayerId,
+      senderName: waitingPlayerName,
+      waitingSince: waitingSinceIso,
+      timeoutSeconds,
       isTournament: true,
     },
   }).catch((err) => console.error(`[Torneo No-Show] Error enviando push a ${opponentId}:`, err));
+
+  createTournamentDbNotification(opponentId, 'tournament_match_invite', waitBody, {
+    roomId: gameRoomId,
+    eventId: matchData.event_id,
+    eventTitle,
+    matchId: matchData.id,
+    roundName: roundLabel,
+    senderId: waitingPlayerId,
+    senderName: waitingPlayerName,
+    isSenderWaiting: true,
+    isTournament: true,
+  }).catch(() => {});
 
   const timer = setTimeout(async () => {
     activeWaitTimers.delete(gameRoomId);
@@ -758,6 +1231,39 @@ async function handleBestOfSeriesAdvancement(
           matchData.player1_id,
           matchData.player2_id
         );
+
+        const { data: evData } = await supabase
+          .from('events')
+          .select('title')
+          .eq('id', matchData.event_id)
+          .maybeSingle();
+        const evTitle = evData?.title || 'Torneo Kasino21';
+        const roundLabel = `${getRoundDisplayName(matchData.round_number)} (Juego ${nextGame}/${matchData.best_of || 3})`;
+
+        for (const pid of [matchData.player1_id, matchData.player2_id].filter(Boolean) as string[]) {
+          const body = `¡Listo el ${roundLabel} de "${evTitle}"! Entra a la mesa para continuar la serie.`;
+          sendPushToUser(pid, {
+            type: 'tournament_match_invite',
+            title: '⚔️ ¡Siguiente Juego Listo!',
+            body,
+            data: {
+              roomId: nextGameMatch.game_room_id,
+              eventId: matchData.event_id,
+              eventTitle: evTitle,
+              matchId: nextGameMatch.id,
+              roundName: roundLabel,
+              isTournament: true,
+            },
+          }).catch(() => {});
+          createTournamentDbNotification(pid, 'round_ready', body, {
+            roomId: nextGameMatch.game_room_id,
+            eventId: matchData.event_id,
+            eventTitle: evTitle,
+            matchId: nextGameMatch.id,
+            roundName: roundLabel,
+            isTournament: true,
+          }).catch(() => {});
+        }
       }
     }
   }
@@ -797,6 +1303,50 @@ async function handleSingleMatchAdvancement(
       const p1Id = filledSlot === 'player1_id' ? winnerId : opponentId;
       const p2Id = filledSlot === 'player2_id' ? winnerId : opponentId;
       notifyTournamentPlayers(io, roomStore, nextMatch.game_room_id, matchData.event_id, p1Id, p2Id);
+
+      // Enviar Push y notificación en bandeja a ambos rivales del nuevo cruce listo
+      const [{ data: evData }, { data: profs }] = await Promise.all([
+        supabase.from('events').select('title').eq('id', matchData.event_id).maybeSingle(),
+        supabase.from('profiles').select('id, username').in('id', [p1Id, p2Id]),
+      ]);
+      const evTitle = evData?.title || 'Torneo Kasino21';
+      const roundLabel = getRoundDisplayName(nextRound);
+      const nameById: Record<string, string> = {};
+      for (const p of profs || []) nameById[p.id] = p.username || 'Tu rival';
+
+      const pairs: Array<[string, string]> = [
+        [p1Id, p2Id],
+        [p2Id, p1Id],
+      ];
+      for (const [targetId, rivalId] of pairs) {
+        const rivalName = nameById[rivalId] || 'tu rival';
+        const body = `Tu cruce de ${roundLabel} en "${evTitle}" vs ${rivalName} ya está listo. ¡Entra a jugar!`;
+        sendPushToUser(targetId, {
+          type: 'tournament_match_invite',
+          title: `🏆 ¡Cruce de ${roundLabel} Listo!`,
+          body,
+          data: {
+            roomId: nextMatch.game_room_id,
+            eventId: matchData.event_id,
+            eventTitle: evTitle,
+            matchId: nextMatch.id,
+            roundName: roundLabel,
+            senderId: rivalId,
+            senderName: rivalName,
+            isTournament: true,
+          },
+        }).catch(() => {});
+        createTournamentDbNotification(targetId, 'round_ready', body, {
+          roomId: nextMatch.game_room_id,
+          eventId: matchData.event_id,
+          eventTitle: evTitle,
+          matchId: nextMatch.id,
+          roundName: roundLabel,
+          senderId: rivalId,
+          senderName: rivalName,
+          isTournament: true,
+        }).catch(() => {});
+      }
     }
   } else {
     await handleTournamentFinal(matchData, winnerId, io);

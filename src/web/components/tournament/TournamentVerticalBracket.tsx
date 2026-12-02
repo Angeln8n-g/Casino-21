@@ -16,6 +16,7 @@ interface TournamentVerticalBracketProps {
   onInviteOpponent: (opponentId: string, match: TournamentMatch) => void;
   onClaimWalkover?: (matchId: string) => void;
   inviteCooldowns: Record<string, number>;
+  invitingMatchId?: string | null;
   onViewPlayer?: (playerId: string) => void;
 }
 
@@ -28,6 +29,7 @@ export function TournamentVerticalBracket({
   onInviteOpponent,
   onClaimWalkover,
   inviteCooldowns,
+  invitingMatchId,
   onViewPlayer,
 }: TournamentVerticalBracketProps) {
   const getRoundsList = () => {
@@ -64,41 +66,12 @@ export function TournamentVerticalBracket({
     setSelectedRound(initialRound);
   }, [initialRound]);
 
-  const userActiveMatch = matches.find(
-    (m) =>
-      m.status !== 'completed' &&
-      currentUserId &&
-      (m.player1?.id === currentUserId || m.player2?.id === currentUserId)
-  );
-
   const filteredMatches = matches
     .filter((m) => m.round === selectedRound)
     .sort((a, b) => a.position - b.position);
 
   return (
     <div className="space-y-6 animate-fade-in">
-      {userActiveMatch && (
-        <div className="relative overflow-hidden rounded-2xl border border-casino-gold/50 bg-slate-900/85 p-4">
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 text-xs font-black text-casino-gold uppercase tracking-widest">
-              <span>⚡</span>
-              <span>Tu Partido Activo</span>
-            </div>
-            <MatchCard
-              match={userActiveMatch}
-              maxParticipants={maxParticipants}
-              currentUserId={currentUserId}
-              isAdmin={isAdmin}
-              onJoinMatch={onJoinMatch}
-              onInviteOpponent={onInviteOpponent}
-              onClaimWalkover={onClaimWalkover}
-              inviteCooldowns={inviteCooldowns}
-              onViewPlayer={onViewPlayer}
-            />
-          </div>
-        </div>
-      )}
-
       {/* Round Selection Pills */}
       <div className="flex justify-start gap-2 overflow-x-auto pb-2 -mx-4 px-4 scrollbar-none">
         {roundsList.map((r) => {
@@ -120,7 +93,7 @@ export function TournamentVerticalBracket({
                   : 'bg-slate-900/70 text-slate-300 border-white/10 hover:border-white/20 hover:text-white'
               }`}
             >
-              <span>{getRoundDisplayName(r, maxParticipants)}</span>
+              <span>{getRoundDisplayName(r)}</span>
               {isRoundCompleted && <span className="text-[10px]">✓</span>}
               {isCurrentActiveRound && !isRoundCompleted && (
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
@@ -149,6 +122,7 @@ export function TournamentVerticalBracket({
                 onInviteOpponent={onInviteOpponent}
                 onClaimWalkover={onClaimWalkover}
                 inviteCooldowns={inviteCooldowns}
+                invitingMatchId={invitingMatchId}
                 onViewPlayer={onViewPlayer}
               />
             ))}

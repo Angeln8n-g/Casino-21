@@ -529,9 +529,10 @@ export default function EventsScreen() {
             onClose={() => setSelectedBracketEvent(null)}
             onJoinMatchRoom={(roomId) => {
               setSelectedBracketEvent(null);
-              router.push({
-                pathname: '/game',
-                params: { roomId },
+              appEvents.emit('join_game_from_invite', {
+                roomId,
+                isTournament: true,
+                isSpectator: false,
               });
             }}
           />

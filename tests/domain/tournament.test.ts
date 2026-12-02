@@ -121,6 +121,13 @@ describe('Tournament 2.0 Domain & Prize Engine', () => {
       expect(getRoundDisplayName(2)).toBe('Cuartos');
       expect(getRoundDisplayName(1)).toBe('Octavos');
       expect(getRoundDisplayName(0)).toBe('16avos');
+
+      // Defensivo si algún caller heredado pasa maxParticipants (8, 16, 32) en lugar de FINAL_ROUND_NUMBER
+      expect(getRoundDisplayName(4, 8)).toBe('Gran Final');
+      expect(getRoundDisplayName(3, 8)).toBe('Semifinales');
+      expect(getRoundDisplayName(2, 8)).toBe('Cuartos');
+      expect(getRoundDisplayName(1, 16)).toBe('Octavos');
+      expect(getRoundDisplayName(0, 32)).toBe('16avos');
     });
 
     test('getTournamentSeedPairs keeps Seed 1 and Seed 2 in opposite halves for 4, 8, 16, 32', () => {

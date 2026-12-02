@@ -76,14 +76,22 @@ function RootContent() {
       isSpectator?: boolean;
     }) => {
       if (!payload?.roomId) return;
+      const normalizedRoomId = payload.roomId.toUpperCase();
+      const isTournamentRoom = Boolean(payload.isTournament || normalizedRoomId.startsWith('T'));
       try {
         const socket = await socketService.connect();
         socket.emit('join_room', {
-          roomId: payload.roomId.toUpperCase(),
+          roomId: normalizedRoomId,
           playerName: profile?.username || 'Jugador',
-          isTournament: payload.isTournament,
+          isTournament: isTournamentRoom,
           isSpectator: payload.isSpectator,
         });
+        if (isTournamentRoom && !payload.isSpectator) {
+          router.push({
+            pathname: '/game',
+            params: { roomId: normalizedRoomId, isTournament: 'true' },
+          });
+        }
       } catch (err) {
         console.warn('Error uniéndose a sala desde invitación/espectador:', err);
       }
@@ -93,13 +101,21 @@ function RootContent() {
       setIsReferralModalOpen(true);
     };
 
+    const handleOpenEvents = () => {
+      if (!pathnameRef.current.includes('events')) {
+        router.push('/(tabs)/events');
+      }
+    };
+
     appEvents.on('join_game_from_invite', handleJoinGameFromInvite);
     appEvents.on('open_referral_modal', handleOpenReferral);
+    appEvents.on('open_events_tab', handleOpenEvents);
     return () => {
       appEvents.off('join_game_from_invite', handleJoinGameFromInvite);
       appEvents.off('open_referral_modal', handleOpenReferral);
+      appEvents.off('open_events_tab', handleOpenEvents);
     };
-  }, [profile?.username]);
+  }, [profile?.username, router]);
 
   // Navegar a /(tabs)/social cuando un toast o notificación emite 'open_social_tab'
   useEffect(() => {

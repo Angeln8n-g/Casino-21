@@ -76,7 +76,7 @@ export function TournamentProgress({ maxParticipants, matches, currentUserId }: 
 
     if (eliminatedRound !== -1) {
       return {
-        label: `Eliminado en ${getRoundDisplayName(eliminatedRound, maxParticipants)}`,
+        label: `Eliminado en ${getRoundDisplayName(eliminatedRound)}`,
         style: 'border-red-500/40 bg-slate-900 text-red-300',
       };
     }
@@ -115,7 +115,7 @@ export function TournamentProgress({ maxParticipants, matches, currentUserId }: 
         {roundsList.map((r, index) => {
           const isCompleted = r < activeRound;
           const isActive = r === activeRound;
-          const label = getRoundDisplayName(r, maxParticipants);
+          const label = getRoundDisplayName(r);
 
           return (
             <React.Fragment key={r}>

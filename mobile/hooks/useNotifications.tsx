@@ -232,8 +232,12 @@ function useNotificationsInternal(): NotificationsContextType {
           });
           setUnreadCount((prev) => prev + 1);
 
-          // Mostrar toast en tiempo real si es aviso del sistema o social (las invitaciones ya abren el modal)
-          if (newNotif.type !== 'game_invitation' && newNotif.type !== 'friend_request') {
+          // Mostrar toast en tiempo real si es aviso del sistema o social (invitaciones y torneos usan su propio toast interactivo)
+          if (
+            newNotif.type !== 'game_invitation' &&
+            newNotif.type !== 'friend_request' &&
+            newNotif.type !== 'tournament_match_invite'
+          ) {
             showToast({
               title: '🔔 Nuevo Aviso',
               message: newNotif.content,
@@ -502,6 +506,140 @@ function useNotificationsInternal(): NotificationsContextType {
       });
     };
 
+    const handleTournamentInvite = (payload: {
+      roomId?: string;
+      eventTitle?: string;
+      roundName?: string;
+      senderName?: string;
+      isSenderWaiting?: boolean;
+    }) => {
+      if (!isMounted || !payload?.roomId) return;
+      const rival = payload.senderName || 'Tu rival';
+      const title = payload.isSenderWaiting
+        ? `⚔️ ¡${rival} te espera en mesa!`
+        : `🔔 ¡${rival} te llama a jugar!`;
+      const body = payload.eventTitle
+        ? `${rival} te espera en ${payload.roundName ? `${payload.roundName} de ` : ''}"${payload.eventTitle}".`
+        : `${rival} está listo para tu partida de torneo.`;
+      appEvents.emit('tournament_refresh');
+      showToast({
+        title,
+        message: body,
+        type: 'warning',
+        actions: [
+          {
+            label: '⚔️ Entrar a Jugar',
+            variant: 'primary',
+            onClick: () => {
+              appEvents.emit('join_game_from_invite', {
+                roomId: payload.roomId,
+                isTournament: true,
+                isSpectator: false,
+              });
+              dismissToast();
+            },
+          },
+          {
+            label: 'Ver Torneos',
+            variant: 'secondary',
+            onClick: () => {
+              appEvents.emit('open_events_tab');
+              dismissToast();
+            },
+          },
+        ],
+      });
+    };
+
+    const handleTournamentOpponentWaiting = (payload: {
+      roomId?: string;
+      eventTitle?: string;
+      roundName?: string;
+      waitingPlayerName?: string;
+    }) => {
+      handleTournamentInvite({
+        roomId: payload?.roomId,
+        eventTitle: payload?.eventTitle,
+        roundName: payload?.roundName,
+        senderName: payload?.waitingPlayerName,
+        isSenderWaiting: true,
+      });
+    };
+
+    const handleTournamentReady = (payload: { gameRoomId?: string; eventId?: string }) => {
+      if (!isMounted || !payload?.gameRoomId) return;
+      appEvents.emit('tournament_refresh');
+      showToast({
+        title: '🏆 ¡Tu Cruce de Torneo Está Listo!',
+        message: 'Ya tienes rival asignado. Entra a la mesa para jugar tu partida.',
+        type: 'success',
+        actions: [
+          {
+            label: '⚔️ Jugar Ahora',
+            variant: 'primary',
+            onClick: () => {
+              appEvents.emit('join_game_from_invite', {
+                roomId: payload.gameRoomId,
+                isTournament: true,
+                isSpectator: false,
+              });
+              dismissToast();
+            },
+          },
+        ],
+      });
+    };
+
+    const handleTournamentStarted = (payload: { eventTitle?: string }) => {
+      if (!isMounted) return;
+      appEvents.emit('tournament_refresh');
+      showToast({
+        title: '🏆 ¡Torneo Iniciado!',
+        message: `Las llaves de "${payload?.eventTitle || 'tu torneo'}" ya comenzaron.`,
+        type: 'success',
+        actions: [
+          {
+            label: 'Ver Llave',
+            variant: 'primary',
+            onClick: () => {
+              appEvents.emit('open_events_tab');
+              dismissToast();
+            },
+          },
+        ],
+      });
+    };
+
+    const handleTournamentCheckInOpen = (payload: { eventTitle?: string }) => {
+      if (!isMounted) return;
+      appEvents.emit('tournament_refresh');
+      showToast({
+        title: '✅ ¡Check-in Abierto!',
+        message: `Confirma tu asistencia para "${payload?.eventTitle || 'tu torneo'}" antes del inicio.`,
+        type: 'warning',
+        actions: [
+          {
+            label: 'Confirmar',
+            variant: 'primary',
+            onClick: () => {
+              appEvents.emit('open_events_tab');
+              dismissToast();
+            },
+          },
+        ],
+      });
+    };
+
+    const handleTournamentWalkoverWon = (payload: { message?: string }) => {
+      if (!isMounted) return;
+      appEvents.emit('tournament_refresh');
+      showToast({
+        title: '⚖️ ¡Avanzaste por Walkover!',
+        message: payload?.message || 'Tu rival no se presentó a tiempo. Avanzaste a la siguiente ronda.',
+        type: 'success',
+      });
+    };
+
     socketService
       .connect()
       .then((socket) => {
@@ -512,6 +650,12 @@ function useNotificationsInternal(): NotificationsContextType {
         socket.on('friend_waiting_for_you', handleFriendWaitingForYou);
         socket.on('friend_connected_sent', handleFriendConnectedSent);
         socket.on('friend_waiting_sent', handleFriendWaitingSent);
+        socket.on('tournament_invite', handleTournamentInvite);
+        socket.on('tournament_opponent_waiting', handleTournamentOpponentWaiting);
+        socket.on('tournament_ready', handleTournamentReady);
+        socket.on('tournament_started', handleTournamentStarted);
+        socket.on('tournament_checkin_open', handleTournamentCheckInOpen);
+        socket.on('tournament_walkover_won', handleTournamentWalkoverWon);
       })
       .catch(() => {});
 
@@ -523,9 +667,15 @@ function useNotificationsInternal(): NotificationsContextType {
         attachedSocket.off('friend_waiting_for_you', handleFriendWaitingForYou);
         attachedSocket.off('friend_connected_sent', handleFriendConnectedSent);
         attachedSocket.off('friend_waiting_sent', handleFriendWaitingSent);
+        attachedSocket.off('tournament_invite', handleTournamentInvite);
+        attachedSocket.off('tournament_opponent_waiting', handleTournamentOpponentWaiting);
+        attachedSocket.off('tournament_ready', handleTournamentReady);
+        attachedSocket.off('tournament_started', handleTournamentStarted);
+        attachedSocket.off('tournament_checkin_open', handleTournamentCheckInOpen);
+        attachedSocket.off('tournament_walkover_won', handleTournamentWalkoverWon);
       }
     };
-  }, [user, showToast]);
+  }, [user, showToast, dismissToast]);
 
   const handleFriendRequest = useCallback(
     async (id: string, status: 'accepted' | 'rejected') => {

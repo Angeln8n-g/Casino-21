@@ -41,6 +41,7 @@ export interface TournamentBracketProps {
   isAdmin?: boolean;
   prizePool?: string;
   inviteCooldowns?: Record<string, number>;
+  invitingMatchId?: string | null;
   onViewPlayer?: (playerId: string) => void;
 }
 
@@ -54,6 +55,7 @@ function MatchNode({
   currentUserId,
   isAdmin,
   inviteCooldowns,
+  invitingMatchId,
   onViewPlayer,
   nowMs,
 }: {
@@ -66,6 +68,7 @@ function MatchNode({
   currentUserId?: string | null;
   isAdmin?: boolean;
   inviteCooldowns?: Record<string, number>;
+  invitingMatchId?: string | null;
   onViewPlayer?: (playerId: string) => void;
   nowMs: number;
 }) {
@@ -213,51 +216,69 @@ function MatchNode({
         </div>
       ) : null}
 
-      {/* Walkover claim or countdown badge on bottom */}
-      {isMyWaitActive && waitRemainingSec === 0 && onClaimWalkover ? (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onClaimWalkover(match.id);
-          }}
-          className="absolute -bottom-3 left-1/2 -translate-x-1/2 bg-amber-400 hover:bg-amber-300 text-black text-[8px] font-black uppercase px-2 py-0.5 rounded-md z-20 whitespace-nowrap shadow-md"
-        >
-          ⚖️ Reclamar Walkover
-        </button>
-      ) : isMyWaitActive && waitRemainingSec > 0 ? (
-        <div className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 bg-slate-900 border border-amber-400/40 text-amber-300 text-[8px] font-mono font-bold px-2 py-0.5 rounded-md z-20 whitespace-nowrap">
-          ⏳ {Math.floor(waitRemainingSec / 60)}:{String(waitRemainingSec % 60).padStart(2, '0')}
-        </div>
-      ) : (
-        (() => {
-          const cooldownEnd = inviteCooldowns?.[match.id] || 0;
-          const isCooldownActive = cooldownEnd > nowMs;
-          const cooldownSeconds = Math.max(0, Math.ceil((cooldownEnd - nowMs) / 1000));
+      {/* Walkover claim, countdown & Push notify badge on bottom */}
+      {(() => {
+        const cooldownEnd = inviteCooldowns?.[match.id] || 0;
+        const isCooldownActive = cooldownEnd > nowMs;
+        const cooldownSeconds = Math.max(0, Math.ceil((cooldownEnd - nowMs) / 1000));
+        const isSending = invitingMatchId === match.id;
 
+        if (isMyWaitActive && waitRemainingSec === 0 && onClaimWalkover) {
           return (
-            opponentId &&
-            onInviteOpponent && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClaimWalkover(match.id);
+              }}
+              className="absolute -bottom-3 left-1/2 -translate-x-1/2 bg-amber-400 hover:bg-amber-300 text-black text-[8px] font-black uppercase px-2 py-0.5 rounded-md z-20 whitespace-nowrap shadow-md"
+            >
+              ⚖️ Reclamar Walkover
+            </button>
+          );
+        }
+
+        if (opponentId && match.game_room_id && onInviteOpponent) {
+          return (
+            <div className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1 z-20 whitespace-nowrap">
+              {isMyWaitActive && waitRemainingSec > 0 && (
+                <span className="bg-slate-900 border border-amber-400/40 text-amber-300 text-[8px] font-mono font-bold px-1.5 py-0.5 rounded-md">
+                  ⏳ {Math.floor(waitRemainingSec / 60)}:{String(waitRemainingSec % 60).padStart(2, '0')}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onInviteOpponent(opponentId, match);
                 }}
-                disabled={isCooldownActive}
-                className={`absolute -bottom-2.5 left-1/2 -translate-x-1/2 text-[8px] font-black uppercase px-2 py-0.5 rounded-md z-20 transition-colors tracking-wider border whitespace-nowrap flex items-center gap-1 ${
-                  isCooldownActive
+                disabled={isCooldownActive || isSending}
+                title="Enviar notificación Push al rival"
+                className={`text-[8px] font-black uppercase px-2 py-0.5 rounded-md transition-colors tracking-wider border flex items-center gap-1 ${
+                  isCooldownActive || isSending
                     ? 'bg-slate-800 text-slate-300 border-slate-700 cursor-not-allowed'
                     : 'bg-casino-gold hover:bg-yellow-400 text-black border-casino-gold'
                 }`}
               >
                 <span>🔔</span>
-                <span className="hidden sm:inline">{isCooldownActive ? `${cooldownSeconds}s` : 'Avisar'}</span>
+                <span className="hidden sm:inline">
+                  {isSending ? '...' : isCooldownActive ? `${cooldownSeconds}s` : 'Push'}
+                </span>
               </button>
-            )
+            </div>
           );
-        })()
-      )}
+        }
+
+        if (isMyWaitActive && waitRemainingSec > 0) {
+          return (
+            <div className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 bg-slate-900 border border-amber-400/40 text-amber-300 text-[8px] font-mono font-bold px-2 py-0.5 rounded-md z-20 whitespace-nowrap">
+              ⏳ {Math.floor(waitRemainingSec / 60)}:{String(waitRemainingSec % 60).padStart(2, '0')}
+            </div>
+          );
+        }
+
+        return null;
+      })()}
 
       <div className="flex flex-col h-full text-[10px] sm:text-xs overflow-hidden rounded-2xl">
         {renderSlot(match.player1, false)}
@@ -284,6 +305,7 @@ export function TournamentBracket({
   isAdmin,
   prizePool,
   inviteCooldowns,
+  invitingMatchId,
   onViewPlayer,
 }: TournamentBracketProps) {
   const [zoom, setZoom] = useState(100);
@@ -326,6 +348,7 @@ export function TournamentBracket({
       currentUserId={currentUserId}
       isAdmin={isAdmin}
       inviteCooldowns={inviteCooldowns}
+      invitingMatchId={invitingMatchId}
       onViewPlayer={onViewPlayer}
       nowMs={nowMs}
     />
@@ -425,7 +448,7 @@ export function TournamentBracket({
                 return (
                   <div key={`left-r-${r}`} className="flex flex-col items-center gap-2">
                     <span className="text-[10px] md:text-xs font-bold uppercase tracking-widest text-slate-300 mb-1">
-                      {getRoundDisplayName(r, maxParticipants)}
+                      {getRoundDisplayName(r)}
                     </span>
                     <div className="flex flex-col justify-around gap-3 sm:gap-4 relative h-full">
                       {[...Array(halfMatches)].map((_, i) => (
@@ -484,7 +507,7 @@ export function TournamentBracket({
                 return (
                   <div key={`right-r-${r}`} className="flex flex-col items-center gap-2">
                     <span className="text-[10px] md:text-xs font-bold uppercase tracking-widest text-slate-300 mb-1">
-                      {getRoundDisplayName(r, maxParticipants)}
+                      {getRoundDisplayName(r)}
                     </span>
                     <div className="flex flex-col justify-around gap-3 sm:gap-4 relative h-full">
                       {[...Array(halfMatches)].map((_, i) => (

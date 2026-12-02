@@ -6,9 +6,11 @@ import { TournamentHero } from './TournamentHero';
 import { TournamentTabs } from './TournamentTabs';
 import { TournamentProgress } from './TournamentProgress';
 import { TournamentVerticalBracket } from './TournamentVerticalBracket';
+import { ActiveMatchActionCard } from './ActiveMatchActionCard';
 import { RewardsCard } from './RewardsCard';
 import { TournamentStats } from './TournamentStats';
 import { TournamentBracket, TournamentMatch } from '../TournamentBracket';
+import { TournamentMatchContext } from '../../services/tournamentApi';
 import {
   calculateDynamicPot,
   parseLegacyCoinPool,
@@ -52,6 +54,12 @@ interface TournamentViewProps {
   currentUserId?: string | null;
   isAdmin: boolean;
   inviteCooldowns: Record<string, number>;
+  invitingMatchId?: string | null;
+  matchContext?: TournamentMatchContext | null;
+  isPushSupported?: boolean;
+  isPushSubscribed?: boolean;
+  isPushLoading?: boolean;
+  onSubscribePush?: () => Promise<boolean>;
   onJoinMatch: (match: TournamentMatch) => void;
   onInviteOpponent: (opponentId: string, match: TournamentMatch) => void;
   onClaimWalkover?: (matchId: string) => void;
@@ -68,6 +76,12 @@ export function TournamentView({
   currentUserId,
   isAdmin,
   inviteCooldowns,
+  invitingMatchId,
+  matchContext,
+  isPushSupported,
+  isPushSubscribed,
+  isPushLoading,
+  onSubscribePush,
   onJoinMatch,
   onInviteOpponent,
   onClaimWalkover,
@@ -152,6 +166,19 @@ export function TournamentView({
   const formattedPrizeLabel =
     resolvedPotCoins > 0 ? `${resolvedPotCoins.toLocaleString('es-ES')} Monedas` : event.prize_pool;
 
+  const userActiveMatches = currentUserId
+    ? matches.filter(
+        (m) =>
+          m.status !== 'completed' &&
+          (m.player1?.id === currentUserId || m.player2?.id === currentUserId)
+      )
+    : [];
+
+  const userActiveMatch =
+    userActiveMatches.find((m) => m.player1 && m.player2 && m.game_room_id) ||
+    userActiveMatches[0] ||
+    null;
+
   return (
     <div className="w-full space-y-6 text-white pb-10">
       {/* Navigation Header */}
@@ -196,6 +223,25 @@ export function TournamentView({
         matches={matches}
         currentUserId={currentUserId}
       />
+
+      {/* Active Match Quick Action Card (visible in both Tree & List layouts) */}
+      {userActiveMatch && currentUserId && (
+        <ActiveMatchActionCard
+          match={userActiveMatch}
+          currentUserId={currentUserId}
+          matchContext={matchContext?.matchId === userActiveMatch.id ? matchContext : null}
+          inviteCooldownEnd={inviteCooldowns[userActiveMatch.id] || 0}
+          isInviting={invitingMatchId === userActiveMatch.id}
+          isPushSupported={isPushSupported}
+          isPushSubscribed={isPushSubscribed}
+          isPushLoading={isPushLoading}
+          onSubscribePush={onSubscribePush}
+          onJoinMatch={onJoinMatch}
+          onInviteOpponent={onInviteOpponent}
+          onClaimWalkover={onClaimWalkover}
+          onViewPlayer={handleViewPlayer}
+        />
+      )}
 
       {/* Tab Selector */}
       <TournamentTabs activeTab={activeTab} onChange={setActiveTab} />
@@ -245,6 +291,7 @@ export function TournamentView({
                 onInviteOpponent={onInviteOpponent}
                 onClaimWalkover={onClaimWalkover}
                 inviteCooldowns={inviteCooldowns}
+                invitingMatchId={invitingMatchId}
                 prizePool={formattedPrizeLabel}
                 onViewPlayer={handleViewPlayer}
               />
@@ -258,6 +305,7 @@ export function TournamentView({
                 onInviteOpponent={onInviteOpponent}
                 onClaimWalkover={onClaimWalkover}
                 inviteCooldowns={inviteCooldowns}
+                invitingMatchId={invitingMatchId}
                 onViewPlayer={handleViewPlayer}
               />
             )}

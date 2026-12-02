@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { LogOut, Bell, Shield, TrendingUp, Trophy, UserPlus } from 'lucide-react';
+import { LogOut, Bell, Shield, TrendingUp, Trophy, UserPlus, Swords } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { usePushNotifications } from '../hooks/usePushNotifications';
 import { supabase } from '../services/supabase';
@@ -511,7 +511,7 @@ function NotificationsDropdownContent({
               Notificaciones Push
             </p>
             <p className="text-[10px] text-gray-300 leading-tight">
-              Recibe avisos de amigos y desafíos al instante
+              Recibe avisos de torneos, rivales y desafíos al instante
             </p>
           </div>
           <button
@@ -538,7 +538,26 @@ function NotificationsDropdownContent({
           </div>
         ) : (
           appNotifications.map((n) => {
+            let meta: Record<string, any> | null = null;
+            if (n.metadata && typeof n.metadata === 'object') {
+              meta = n.metadata as Record<string, any>;
+            } else if (typeof n.metadata === 'string') {
+              try {
+                const parsed = JSON.parse(n.metadata);
+                if (parsed && typeof parsed === 'object') meta = parsed;
+              } catch {}
+            }
+
             const isSocialNotice = n.type === 'friend_request' || n.type === 'friend_connected' || n.type === 'friend_waiting';
+            const isTournamentMatchNotice =
+              n.type === 'tournament_match_invite' || n.type === 'round_ready';
+            const isTournamentGeneralNotice =
+              n.type === 'tournament_start' ||
+              n.type === 'tournament_checkin' ||
+              n.type === 'tournament_walkover' ||
+              n.type === 'tournament_rewards';
+            const isTournamentNotice = isTournamentMatchNotice || isTournamentGeneralNotice;
+
             return (
               <div
                 key={n.id}
@@ -547,19 +566,36 @@ function NotificationsDropdownContent({
                   onClose();
                   if (isSocialNotice) {
                     window.dispatchEvent(new CustomEvent('open_social_tab', { detail: { tab: 'friends' } }));
+                    return;
                   }
-                  if (n.type === 'game_invitation' && n.metadata) {
+                  if (isTournamentNotice) {
+                    const roomId = meta?.roomId || meta?.room_id || meta?.game_room_id;
+                    const eventId = meta?.eventId || meta?.event_id;
+                    if (isTournamentMatchNotice && roomId) {
+                      window.dispatchEvent(
+                        new CustomEvent('join_game_from_invite', {
+                          detail: { roomId: String(roomId), isTournament: true, isSpectator: false },
+                        })
+                      );
+                    } else {
+                      window.dispatchEvent(
+                        new CustomEvent('open_events_tab', { detail: { eventId: eventId ? String(eventId) : undefined } })
+                      );
+                    }
+                    return;
+                  }
+                  if (n.type === 'game_invitation' && meta) {
                     onChallengeClick?.({
-                      invitationId: n.metadata.invitation_id,
-                      senderId: n.metadata.sender_id,
-                      username: n.metadata.senderName || n.metadata.sender_username || 'Amigo',
-                      elo: n.metadata.sender_elo || 1000,
-                      level: n.metadata.sender_level || 1,
-                      wins: n.metadata.sender_wins || 0,
-                      losses: n.metadata.sender_losses || 0,
-                      xp: n.metadata.sender_xp || 0,
-                      roomId: n.metadata.roomId || n.metadata.room_id || '????',
-                      expiresAt: n.metadata.expiresAt || n.metadata.expires_at
+                      invitationId: meta.invitation_id,
+                      senderId: meta.sender_id,
+                      username: meta.senderName || meta.sender_username || meta.sender_name || 'Amigo',
+                      elo: meta.sender_elo || 1000,
+                      level: meta.sender_level || 1,
+                      wins: meta.sender_wins || 0,
+                      losses: meta.sender_losses || 0,
+                      xp: meta.sender_xp || 0,
+                      roomId: meta.roomId || meta.room_id || '????',
+                      expiresAt: meta.expiresAt || meta.expires_at
                     });
                   }
                 }}
@@ -582,9 +618,19 @@ function NotificationsDropdownContent({
                 <div className="flex gap-3">
                   <div className={`
                     w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border border-white/5
-                    ${n.type === 'game_invitation' ? 'bg-casino-gold/20 text-casino-gold' : isSocialNotice ? 'bg-emerald-500/20 text-emerald-400' : 'bg-blue-500/20 text-blue-400'}
+                    ${
+                      isTournamentMatchNotice
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : isTournamentGeneralNotice || n.type === 'game_invitation'
+                        ? 'bg-casino-gold/20 text-casino-gold'
+                        : isSocialNotice
+                        ? 'bg-emerald-500/20 text-emerald-400'
+                        : 'bg-blue-500/20 text-blue-400'
+                    }
                   `}>
-                    {n.type === 'game_invitation' ? (
+                    {isTournamentMatchNotice ? (
+                      <Swords className="w-5 h-5" />
+                    ) : isTournamentGeneralNotice || n.type === 'game_invitation' ? (
                       <Trophy className="w-5 h-5" />
                     ) : isSocialNotice ? (
                       <UserPlus className="w-5 h-5" />
@@ -594,7 +640,11 @@ function NotificationsDropdownContent({
                   </div>
                   <div className="flex-1 min-w-0">
                     <h4 className="text-[10px] font-black text-white/50 uppercase tracking-widest mb-1">
-                      {n.type === 'game_invitation'
+                      {isTournamentMatchNotice
+                        ? 'Torneo · Aviso de Rival'
+                        : isTournamentGeneralNotice
+                        ? 'Torneo Oficial'
+                        : n.type === 'game_invitation'
                         ? 'Desafío Real'
                         : isSocialNotice
                         ? 'Aviso Social'

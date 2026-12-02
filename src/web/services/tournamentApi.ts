@@ -110,12 +110,78 @@ export async function claimTournamentWalkoverApi(matchId: string): Promise<{
   }
 }
 
-export async function inviteTournamentOpponentApi(payload: {
-  opponentId: string;
-  roomId: string;
+export interface InviteDeliveryInfo {
+  pushSent: number;
+  pushSubscriptions: number;
+  socketOnline: boolean;
+  inAppSaved: boolean;
+  vapidConfigured?: boolean;
+}
+
+export interface InviteTournamentOpponentResponse {
+  success: boolean;
+  error?: string;
+  retryAfterSeconds?: number;
+  matchId?: string;
+  eventId?: string;
+  eventTitle?: string;
+  roundName?: string;
+  roomId?: string;
+  opponentId?: string;
+  opponentName?: string;
+  delivered?: InviteDeliveryInfo;
+}
+
+export interface TournamentMatchContext {
+  matchId: string;
+  eventId: string;
   eventTitle: string;
+  roundNumber: number;
+  roundName: string;
+  maxParticipants: number;
+  roomId: string | null;
+  status: string;
+  bestOf: number;
+  seriesGame: number;
+  waitingPlayerId: string | null;
+  waitingSince: string | null;
+  timeoutSeconds: number;
+  inviteCooldownSeconds: number;
+  opponent: {
+    id: string;
+    username: string;
+    avatar: string | null;
+    isOnline: boolean;
+    hasPushEnabled: boolean;
+    pushSubscriptionsCount: number;
+  } | null;
+}
+
+export function formatInviteDeliveryMessage(res: InviteTournamentOpponentResponse): string {
+  const rival = res.opponentName || 'tu rival';
+  const d = res.delivered;
+  if (!d) return `🔔 Aviso enviado a ${rival}.`;
+
+  if (d.pushSent > 0 && d.socketOnline) {
+    return `🔔 Notificación Push enviada a ${rival} (${d.pushSent} disp.) + alerta en vivo.`;
+  }
+  if (d.pushSent > 0) {
+    return `🔔 Notificación Push enviada a ${rival} (${d.pushSent} ${d.pushSent === 1 ? 'dispositivo' : 'dispositivos'}) y guardada en su bandeja.`;
+  }
+  if (d.socketOnline) {
+    return `⚡ Alerta enviada en vivo a ${rival} (está conectado ahora, sin Push activo).`;
+  }
+  return `📨 Aviso guardado en la bandeja de ${rival} (aún no tiene notificaciones Push activadas).`;
+}
+
+export async function inviteTournamentOpponentApi(payload: {
+  matchId?: string;
+  opponentId?: string;
+  roomId?: string;
+  eventTitle?: string;
   senderName?: string;
-}): Promise<{ success: boolean; error?: string }> {
+  message?: string;
+}): Promise<InviteTournamentOpponentResponse> {
   try {
     const res = await fetch(`${getBackendBaseUrl()}/api/tournament/invite-opponent`, {
       method: 'POST',
@@ -123,12 +189,41 @@ export async function inviteTournamentOpponentApi(payload: {
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return { success: false, error: data?.error || 'No se pudo enviar el aviso' };
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || 'No se pudo enviar el aviso',
+        retryAfterSeconds: typeof data?.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined,
+      };
     }
-    return { success: true };
+    return { ...data, success: true };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Error de red al enviar el aviso' };
+  }
+}
+
+export async function getTournamentMatchContextApi(params: {
+  eventId?: string;
+  roomId?: string;
+  matchId?: string;
+}): Promise<{ success: boolean; match: TournamentMatchContext | null; error?: string }> {
+  try {
+    const qs = new URLSearchParams();
+    if (params.eventId) qs.set('eventId', params.eventId);
+    if (params.roomId) qs.set('roomId', params.roomId);
+    if (params.matchId) qs.set('matchId', params.matchId);
+
+    const res = await fetch(`${getBackendBaseUrl()}/api/tournament/my-match-context?${qs.toString()}`, {
+      method: 'GET',
+      headers: await getAuthHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return { success: false, match: null, error: data?.error };
+    }
+    return { success: true, match: (data.match as TournamentMatchContext) || null };
+  } catch (err: any) {
+    return { success: false, match: null, error: err?.message };
   }
 }
 

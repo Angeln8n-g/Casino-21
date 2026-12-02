@@ -8,7 +8,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Bell, Trophy, Shield, UserPlus, Trash2, CheckCheck, X } from 'lucide-react-native';
+import { Bell, Trophy, Shield, UserPlus, Trash2, CheckCheck, X, Swords } from 'lucide-react-native';
 import { AppNotification, GameInviteToastData } from '../../hooks/useNotifications';
 import { appEvents } from '../../utils/events';
 import { triggerHaptic } from '../../utils/haptics';
@@ -289,9 +289,27 @@ export function NotificationsModal({
             </View>
           ) : (
             appNotifications.map((n) => {
+              let meta: Record<string, any> | null = null;
+              if (n.metadata && typeof n.metadata === 'object') {
+                meta = n.metadata;
+              } else if (typeof n.metadata === 'string') {
+                try {
+                  const parsed = JSON.parse(n.metadata);
+                  if (parsed && typeof parsed === 'object') meta = parsed;
+                } catch {}
+              }
+
               const isGameInvite = n.type === 'game_invitation';
               const isFriendReq = n.type === 'friend_request';
               const isSocialNotice = n.type === 'friend_connected' || n.type === 'friend_waiting';
+              const isTournamentMatchNotice =
+                n.type === 'tournament_match_invite' || n.type === 'round_ready';
+              const isTournamentGeneralNotice =
+                n.type === 'tournament_start' ||
+                n.type === 'tournament_checkin' ||
+                n.type === 'tournament_walkover' ||
+                n.type === 'tournament_rewards';
+              const isTournamentNotice = isTournamentMatchNotice || isTournamentGeneralNotice;
 
               return (
                 <Pressable
@@ -308,22 +326,33 @@ export function NotificationsModal({
                       setTimeout(() => {
                         appEvents.emit('open_social_tab', { tab: 'friends' });
                       }, 100);
-                    } else if (isGameInvite && n.metadata) {
+                    } else if (isTournamentNotice) {
+                      const targetRoomId = meta?.roomId || meta?.room_id || meta?.game_room_id;
+                      if (isTournamentMatchNotice && targetRoomId) {
+                        appEvents.emit('join_game_from_invite', {
+                          roomId: String(targetRoomId),
+                          isTournament: true,
+                          isSpectator: false,
+                        });
+                      } else {
+                        router.push('/(tabs)/events');
+                      }
+                    } else if (isGameInvite && meta) {
                       onChallengeClick({
-                        invitationId: String(n.metadata.invitation_id || ''),
-                        senderId: String(n.metadata.sender_id || ''),
+                        invitationId: String(meta.invitation_id || ''),
+                        senderId: String(meta.sender_id || ''),
                         username: String(
-                          n.metadata.senderName || n.metadata.sender_username || 'Amigo'
+                          meta.senderName || meta.sender_username || meta.sender_name || 'Amigo'
                         ),
-                        elo: Number(n.metadata.sender_elo || 1000),
-                        level: Number(n.metadata.sender_level || 1),
-                        wins: Number(n.metadata.sender_wins || 0),
-                        losses: Number(n.metadata.sender_losses || 0),
-                        xp: Number(n.metadata.sender_xp || 0),
-                        roomId: String(n.metadata.roomId || n.metadata.room_id || '????'),
+                        elo: Number(meta.sender_elo || 1000),
+                        level: Number(meta.sender_level || 1),
+                        wins: Number(meta.sender_wins || 0),
+                        losses: Number(meta.sender_losses || 0),
+                        xp: Number(meta.sender_xp || 0),
+                        roomId: String(meta.roomId || meta.room_id || '????'),
                         expiresAt: String(
-                          n.metadata.expiresAt ||
-                            n.metadata.expires_at ||
+                          meta.expiresAt ||
+                            meta.expires_at ||
                             new Date(Date.now() + 60000).toISOString()
                         ),
                       });
@@ -374,7 +403,9 @@ export function NotificationsModal({
                         width: 40,
                         height: 40,
                         borderRadius: 12,
-                        backgroundColor: isGameInvite
+                        backgroundColor: isTournamentMatchNotice
+                          ? 'rgba(16, 185, 129, 0.18)'
+                          : isTournamentGeneralNotice || isGameInvite
                           ? 'rgba(251, 191, 36, 0.18)'
                           : isFriendReq
                           ? 'rgba(16, 185, 129, 0.18)'
@@ -385,7 +416,9 @@ export function NotificationsModal({
                         justifyContent: 'center',
                       }}
                     >
-                      {isGameInvite ? (
+                      {isTournamentMatchNotice ? (
+                        <Swords color="#34d399" size={18} />
+                      ) : isTournamentGeneralNotice || isGameInvite ? (
                         <Trophy color="#fbbf24" size={18} />
                       ) : isFriendReq ? (
                         <UserPlus color="#34d399" size={18} />
@@ -405,7 +438,11 @@ export function NotificationsModal({
                           marginBottom: 3,
                         }}
                       >
-                        {isGameInvite
+                        {isTournamentMatchNotice
+                          ? 'Torneo · Aviso de Rival'
+                          : isTournamentGeneralNotice
+                          ? 'Torneo Oficial'
+                          : isGameInvite
                           ? 'Desafío Real'
                           : isFriendReq
                           ? 'Solicitud de Amistad'

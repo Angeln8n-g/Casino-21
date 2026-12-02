@@ -32,18 +32,59 @@ export interface PushPayload {
     senderName?: string;
     expiresAt?: string;
     eventId?: string;
+    eventTitle?: string;
+    matchId?: string;
+    roundName?: string;
+    waitingSince?: string;
+    timeoutSeconds?: number;
     isTournament?: boolean;
   };
+}
+
+export interface PushDeliveryResult {
+  sent: number;
+  totalSubscriptions: number;
+  failed: number;
+  cleaned: number;
+  vapidConfigured: boolean;
+}
+
+/**
+ * Devuelve cuántas suscripciones Web Push activas tiene registradas un usuario.
+ */
+export async function getUserPushSubscriptionCount(userId: string): Promise<number> {
+  if (!userId) return 0;
+  try {
+    const { count, error } = await supabase
+      .from('push_subscriptions')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId);
+    if (error) {
+      console.error(`Error consultando suscripciones push de ${userId}:`, error);
+      return 0;
+    }
+    return count ?? 0;
+  } catch (err) {
+    console.error(`Excepción consultando suscripciones push de ${userId}:`, err);
+    return 0;
+  }
 }
 
 /**
  * Envía una notificación Push al usuario especificado.
  * Si alguna suscripción ha caducado (errores 404 o 410), se elimina automáticamente de la base de datos.
+ * Retorna métricas reales de entrega para informar al remitente.
  */
-export async function sendPushToUser(userId: string, payload: PushPayload): Promise<void> {
+export async function sendPushToUser(userId: string, payload: PushPayload): Promise<PushDeliveryResult> {
   if (!vapidPublicKey || !vapidPrivateKey) {
     console.warn('Ignorando envío push: Claves VAPID no configuradas.');
-    return;
+    return {
+      sent: 0,
+      totalSubscriptions: 0,
+      failed: 0,
+      cleaned: 0,
+      vapidConfigured: false,
+    };
   }
 
   try {
@@ -55,23 +96,42 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
 
     if (error) {
       console.error(`Error al obtener suscripciones de push para usuario ${userId}:`, error);
-      return;
+      return {
+        sent: 0,
+        totalSubscriptions: 0,
+        failed: 0,
+        cleaned: 0,
+        vapidConfigured: true,
+      };
     }
 
     if (!subscriptions || subscriptions.length === 0) {
-      return; // El usuario no tiene dispositivos suscritos
+      return {
+        sent: 0,
+        totalSubscriptions: 0,
+        failed: 0,
+        cleaned: 0,
+        vapidConfigured: true,
+      };
     }
 
     console.log(`Enviando notificación push a ${subscriptions.length} dispositivo(s) del usuario ${userId}`);
+
+    let sent = 0;
+    let failed = 0;
+    let cleaned = 0;
 
     // 2. Enviar la notificación en paralelo
     const promises = subscriptions.map(async (sub) => {
       try {
         const rawSub = sub.subscription as any;
         await webpush.sendNotification(rawSub, JSON.stringify(payload));
+        sent += 1;
       } catch (err: any) {
+        failed += 1;
         // Si el endpoint ha expirado o ya no es válido, eliminar de la base de datos
         if (err.statusCode === 410 || err.statusCode === 404) {
+          cleaned += 1;
           console.log(`Suscripción de push expirada o inválida (${err.statusCode}). Eliminando de la BD.`);
           const { error: deleteError } = await supabase
             .from('push_subscriptions')
@@ -87,7 +147,22 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
     });
 
     await Promise.all(promises);
+
+    return {
+      sent,
+      totalSubscriptions: subscriptions.length,
+      failed,
+      cleaned,
+      vapidConfigured: true,
+    };
   } catch (err) {
     console.error(`Error general al enviar push al usuario ${userId}:`, err);
+    return {
+      sent: 0,
+      totalSubscriptions: 0,
+      failed: 0,
+      cleaned: 0,
+      vapidConfigured: true,
+    };
   }
 }
