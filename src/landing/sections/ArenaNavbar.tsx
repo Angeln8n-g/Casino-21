@@ -1,7 +1,8 @@
 import React, { useState, useEffect, memo } from 'react';
-import { Menu, X, Play, Sparkles, BookOpen } from 'lucide-react';
+import { Menu, X, Play, Download } from 'lucide-react';
 import { useFocusTrap } from '../../web/hooks/useFocusTrap';
 import brand21Icon from '../../Public/brand21Icon-164.webp';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION } from '../../web/utils/apkDownload';
 
 interface Props {
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
@@ -90,6 +91,16 @@ function ArenaNavbar({ scrollContainerRef, onlineCount = 28 }: Props) {
         {/* Action CTAs */}
         <div className="flex items-center gap-2 sm:gap-3">
           <a
+            href={APK_DOWNLOAD_URL}
+            download={APK_FILENAME}
+            title={`Descargar App Android (${APK_VERSION})`}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 sm:py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 font-['Chakra_Petch'] text-xs sm:text-sm font-bold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          >
+            <Download size={14} className="text-emerald-300" aria-hidden="true" />
+            <span>APK</span>
+          </a>
+
+          <a
             href="/login"
             className="inline-flex items-center gap-2 bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-[#050811] px-4 sm:px-5 py-2 sm:py-2.5 rounded-xl font-['Russo_One'] text-xs sm:text-sm font-black tracking-wide shadow-[0_2px_15px_rgba(251,191,36,0.3)] hover:shadow-[0_4px_22px_rgba(251,191,36,0.45)] transition-all transform hover:scale-[1.02] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
           >
@@ -144,6 +155,14 @@ function ArenaNavbar({ scrollContainerRef, onlineCount = 28 }: Props) {
               className="flex items-center justify-center gap-2 py-3.5 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-500 text-[#050811] font-['Russo_One'] font-black text-sm tracking-wide"
             >
               <Play size={16} className="fill-current" /> ENTRAR A LA ARENA
+            </a>
+            <a
+              href={APK_DOWNLOAD_URL}
+              download={APK_FILENAME}
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex items-center justify-center gap-2 py-3.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 font-['Chakra_Petch'] font-bold text-sm"
+            >
+              <Download size={16} className="text-emerald-300" /> DESCARGAR APP ANDROID (APK {APK_VERSION})
             </a>
           </div>
         </div>

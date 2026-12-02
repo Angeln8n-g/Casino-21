@@ -52,7 +52,7 @@ export const faqData: FAQItem[] = [
   },
   {
     question: '¿El juego funciona en móvil?',
-    answer: 'Sí, Kasino21 es completamente responsivo y funciona en navegadores móviles. También puedes instalarlo como PWA (Progressive Web App) para una experiencia más parecida a una app nativa con acceso directo desde tu pantalla de inicio.',
+    answer: 'Sí, Kasino21 funciona en navegadores móviles, se puede instalar como PWA (Progressive Web App) en iOS o Android, y además cuenta con su aplicación oficial para Android descargable en formato APK directamente desde la web.',
     category: 'General',
   },
   {

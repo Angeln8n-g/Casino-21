@@ -1,6 +1,7 @@
 import React, { memo } from 'react';
 import type { TestimonialEntry } from '../hooks/useLandingData';
-import { Globe, Smartphone, Play, Star, MessageSquare, Youtube, Instagram, ShieldCheck } from 'lucide-react';
+import { Globe, Smartphone, Play, Star, MessageSquare, Youtube, Instagram, ShieldCheck, Download } from 'lucide-react';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION, APK_SIZE_LABEL } from '../../web/utils/apkDownload';
 
 interface Props {
   testimonials: TestimonialEntry[];
@@ -10,18 +11,18 @@ function CommunityAndCtaSection({ testimonials }: Props) {
   return (
     <section className="py-24 px-4 sm:px-6 lg:px-8 relative bg-[#050811]">
       <div className="max-w-7xl mx-auto space-y-20">
-        {/* Play Anywhere: Web & PWA */}
-        <div>
+        {/* Play Anywhere: Web, Android APK & PWA */}
+        <div id="descargar">
           <div className="text-left max-w-3xl mb-12">
             <h2 className="text-3xl sm:text-5xl font-black font-['Russo_One'] text-white tracking-tight">
               Juega donde quieras
             </h2>
             <p className="mt-3 text-base sm:text-lg text-gray-300 font-['Chakra_Petch'] leading-relaxed">
-              KASINO21 está optimizado para funcionar con latencia ultrabaja en cualquier dispositivo directamente desde tu navegador web o instalable como PWA.
+              KASINO21 funciona con latencia ultrabaja en navegador web, instalable como PWA o mediante nuestra aplicación oficial para Android (APK).
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             {/* Web Browser */}
             <div className="p-7 rounded-3xl bg-[#081020] border border-white/10 hover:border-amber-400/40 transition-colors space-y-4 flex flex-col justify-between">
               <div className="space-y-3">
@@ -32,7 +33,7 @@ function CommunityAndCtaSection({ testimonials }: Props) {
                   Navegador Web Instantáneo
                 </h3>
                 <p className="text-xs sm:text-sm text-gray-300 font-['Chakra_Petch'] leading-relaxed">
-                  Entra directo desde Chrome, Safari, Firefox o Edge en PC o laptop. Sin instalaciones, sin registros obligatorios para probar y con pantalla completa fluida.
+                  Entra directo desde Chrome, Safari, Firefox o Edge en PC o laptop. Sin instalaciones, con sincronización instantánea y pantalla completa fluida.
                 </p>
               </div>
 
@@ -46,24 +47,57 @@ function CommunityAndCtaSection({ testimonials }: Props) {
               </div>
             </div>
 
-            {/* Progressive Web App */}
-            <div className="p-7 rounded-3xl bg-[#081020] border border-emerald-500/30 hover:border-emerald-400/60 transition-colors space-y-4 flex flex-col justify-between shadow-lg">
+            {/* Official Android APK */}
+            <div className="p-7 rounded-3xl bg-gradient-to-b from-[#0b1b24] to-[#081020] border border-emerald-400/45 hover:border-emerald-300/80 transition-colors space-y-4 flex flex-col justify-between shadow-[0_12px_35px_rgba(16,185,129,0.12)]">
               <div className="space-y-3">
-                <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center text-emerald-300">
+                    <Download size={24} />
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 font-['Chakra_Petch'] text-[11px] font-bold">
+                    Android · {APK_VERSION} · {APK_SIZE_LABEL}
+                  </span>
+                </div>
+                <h3 className="text-xl font-black font-['Russo_One'] text-white">
+                  App Oficial Android (APK)
+                </h3>
+                <p className="text-xs sm:text-sm text-gray-200 font-['Chakra_Petch'] leading-relaxed">
+                  Descarga e instala la app nativa en tu celular Android con alertas push de torneos, sonido nativo y mesas táctiles optimizadas.
+                </p>
+                <p className="text-[11px] text-emerald-200/80 font-['Chakra_Petch'] leading-snug">
+                  Si Android pregunta al instalar, habilita «Permitir desde esta fuente» en tu navegador.
+                </p>
+              </div>
+
+              <div className="pt-4 border-t border-white/[0.08]">
+                <a
+                  href={APK_DOWNLOAD_URL}
+                  download={APK_FILENAME}
+                  className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-[#050811] font-['Russo_One'] text-xs font-black tracking-wide transition-all shadow-[0_4px_20px_rgba(52,211,153,0.3)]"
+                >
+                  <Download size={14} aria-hidden="true" /> DESCARGAR APK ANDROID
+                </a>
+              </div>
+            </div>
+
+            {/* Progressive Web App */}
+            <div className="p-7 rounded-3xl bg-[#081020] border border-cyan-500/30 hover:border-cyan-400/60 transition-colors space-y-4 flex flex-col justify-between shadow-lg">
+              <div className="space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-cyan-500/10 border border-cyan-400/30 flex items-center justify-center text-cyan-300">
                   <Smartphone size={24} />
                 </div>
                 <h3 className="text-xl font-black font-['Russo_One'] text-white">
-                  Web App Progresiva (PWA)
+                  Web App Progresiva (iOS / PWA)
                 </h3>
                 <p className="text-xs sm:text-sm text-gray-300 font-['Chakra_Petch'] leading-relaxed">
-                  En iPhone, iPad o Android pulsa "Compartir → Agregar a pantalla de inicio" para disfrutar de una experiencia fluida a pantalla completa idéntica a una aplicación instalada.
+                  En iPhone, iPad o Android pulsa "Compartir → Agregar a pantalla de inicio" para jugar a pantalla completa sin descargas pesadas.
                 </p>
               </div>
 
               <div className="pt-4 border-t border-white/[0.06]">
                 <a
                   href="/login"
-                  className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-[#050811] font-['Russo_One'] text-xs font-black tracking-wide transition-all"
+                  className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-cyan-400/15 hover:bg-cyan-400/25 border border-cyan-400/40 text-cyan-100 font-['Russo_One'] text-xs font-black tracking-wide transition-all"
                 >
                   <Play size={14} className="fill-current" /> ABRIR EN MÓVIL / PWA
                 </a>
@@ -158,6 +192,15 @@ function CommunityAndCtaSection({ testimonials }: Props) {
                 className="inline-flex items-center justify-center gap-2.5 px-9 py-4 rounded-xl bg-gradient-to-r from-amber-400 to-yellow-500 hover:from-amber-300 hover:to-yellow-400 text-[#050811] font-['Russo_One'] font-black text-base tracking-wide shadow-[0_4px_30px_rgba(251,191,36,0.4)] transition-all transform hover:scale-105 active:scale-95"
               >
                 <Play size={18} className="fill-current" /> JUGAR GRATIS AHORA
+              </a>
+
+              <a
+                href={APK_DOWNLOAD_URL}
+                download={APK_FILENAME}
+                className="inline-flex items-center justify-center gap-2 px-6 py-4 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-100 font-['Chakra_Petch'] font-bold text-sm transition-all"
+              >
+                <Download size={16} className="text-emerald-300" aria-hidden="true" />
+                <span>Descargar APK ({APK_VERSION})</span>
               </a>
 
               <a

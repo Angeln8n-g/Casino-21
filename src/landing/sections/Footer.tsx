@@ -1,6 +1,7 @@
 import React, { memo } from 'react';
-import { Youtube, Instagram, ShieldCheck, Building2 } from 'lucide-react';
+import { Youtube, Instagram, ShieldCheck, Building2, Download } from 'lucide-react';
 import brand21Icon from '../../Public/brand21Icon-164.webp';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION } from '../../web/utils/apkDownload';
 
 interface Props {
   onOpenSponsorModal?: () => void;
@@ -59,6 +60,14 @@ function Footer({ onOpenSponsorModal }: Props) {
               {link.label}
             </a>
           ))}
+          <a
+            href={APK_DOWNLOAD_URL}
+            download={APK_FILENAME}
+            className="text-xs font-['Chakra_Petch'] font-bold text-emerald-300 hover:text-emerald-200 transition-colors uppercase tracking-wider py-1 inline-flex items-center gap-1"
+          >
+            <Download size={12} aria-hidden="true" />
+            <span>APK Android ({APK_VERSION})</span>
+          </a>
           {onOpenSponsorModal && (
             <button
               type="button"

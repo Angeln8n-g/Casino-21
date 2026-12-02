@@ -2,8 +2,8 @@ import React from 'react';
 import { ProfileHeader } from './ProfileHeader';
 import { AudioControlButton } from './AudioControlButton';
 import brand21Icon from '../../Public/brand21Icon-164.webp';
-import { Menu, Gift } from 'lucide-react';
-import { triggerHaptic } from '../utils/haptics';
+import { Download } from 'lucide-react';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION } from '../utils/apkDownload';
 
 export type DesktopTab = 'all' | 'lobby' | 'social' | 'stats' | 'events' | 'store' | 'admin';
 
@@ -53,6 +53,17 @@ export function TopNavbar({
           </div>
 
           
+          <div className="flex items-center gap-2">
+            <a
+              href={APK_DOWNLOAD_URL}
+              download={APK_FILENAME}
+              title={`Descargar App Android (APK ${APK_VERSION})`}
+              aria-label={`Descargar App Android APK ${APK_VERSION}`}
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 text-xs font-bold transition-colors shrink-0"
+            >
+              <Download className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+              <span className="hidden sm:inline">APK</span>
+            </a>
             <AudioControlButton />
             <ProfileHeader
               compact
@@ -64,6 +75,7 @@ export function TopNavbar({
               onDeleteRead={onDeleteRead}
               onDeleteNotification={onDeleteNotification}
             />
+          </div>
           </div>
         </div>
     </header>

@@ -1,6 +1,7 @@
 import React, { memo } from 'react';
-import { Play, Sparkles, ArrowRight, ShieldCheck, Zap } from 'lucide-react';
+import { Play, ArrowRight, Zap, Download } from 'lucide-react';
 import LandingCard from '../components/LandingCard';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION } from '../../web/utils/apkDownload';
 
 interface Props {
   onExploreMechanics?: () => void;
@@ -45,9 +46,21 @@ function ArenaHero({ onExploreMechanics }: Props) {
             </a>
 
             <a
+              href={APK_DOWNLOAD_URL}
+              download={APK_FILENAME}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-6 py-4 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 hover:border-emerald-300/70 text-emerald-100 font-['Chakra_Petch'] font-bold text-sm transition-all transform hover:scale-[1.01] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              <Download size={17} className="text-emerald-300" aria-hidden="true" />
+              <span>Descargar APK Android</span>
+              <span className="px-1.5 py-0.5 rounded-md bg-emerald-400/20 text-emerald-200 text-[10px] font-bold tracking-wide">
+                {APK_VERSION}
+              </span>
+            </a>
+
+            <a
               href="#mecanicas"
               onClick={onExploreMechanics}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-4 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 text-white font-['Chakra_Petch'] font-bold text-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-4 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 text-white font-['Chakra_Petch'] font-bold text-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
             >
               <span>Ver Cómo se Juega</span>
               <ArrowRight size={16} aria-hidden="true" />

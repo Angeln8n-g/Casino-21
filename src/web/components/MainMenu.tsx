@@ -16,7 +16,8 @@ import type { DesktopTab } from './TopNavbar';
 import { EventsPage } from './EventsPage';
 import { AdminPanel } from './AdminPanel';
 import { motion } from 'framer-motion';
-import { Menu, X } from 'lucide-react';
+import { Menu, X, Download } from 'lucide-react';
+import { APK_DOWNLOAD_URL, APK_FILENAME, APK_VERSION, APK_SIZE_LABEL } from '../utils/apkDownload';
 import { useNotifications } from '../hooks/useNotifications';
 import { NotificationToast } from './NotificationToast';
 import { GameInvitationModal } from './GameInvitationModal';
@@ -1155,6 +1156,22 @@ export function MainMenu() {
                 <ProfileHistory />
                 <h3 className="section-header">🏅 Logros Recientes</h3>
                 <RecentAchievements />
+                <div className="mt-4 p-4 rounded-2xl bg-emerald-950/35 border border-emerald-400/30 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-white">App Oficial Android (APK)</div>
+                    <div className="text-xs text-emerald-200/80">
+                      {APK_VERSION} · {APK_SIZE_LABEL} · Notificaciones push y audio nativo
+                    </div>
+                  </div>
+                  <a
+                    href={APK_DOWNLOAD_URL}
+                    download={APK_FILENAME}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-black text-xs uppercase tracking-wide shrink-0 transition-colors"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    <span>Descargar</span>
+                  </a>
+                </div>
               </div>
             )}
             {mobileTab === 'events' && (
