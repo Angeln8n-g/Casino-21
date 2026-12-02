@@ -57,6 +57,30 @@ export function GameProvider({ children }: { children: ReactNode }) {
     let currentSocket: any = null;
     let retryTimer: any = null;
 
+    const handleRoomClosed = ({ roomId: closedRoomId, reason }: { roomId?: string; reason?: string }) => {
+      if (reason === 'replaced_by_new_bot_room') return;
+      const activeRoomId = localStorage.getItem('casino21_roomId');
+      if (closedRoomId && activeRoomId && closedRoomId !== activeRoomId) return;
+
+      localStorage.removeItem('casino21_roomId');
+      setGameState(null);
+      setMatchAbandonedData(null);
+      setStatsData(null);
+      setRematchStatus(null);
+      setScoringTimeoutReady([]);
+      setDisconnectionMessage(null);
+
+      if (reason === 'afk_timeout') {
+        setError('Partida contra bot cerrada automáticamente tras 3 turnos sin actividad (AFK).');
+      } else if (reason === 'bot_scoring_timeout') {
+        setError('La partida contra bot se cerró por espera prolongada entre rondas.');
+      } else if (reason === 'bot_turn_recovery_failed') {
+        setError('La sala de bot fue cerrada por seguridad ante un estado inesperado.');
+      } else if (reason === 'human_disconnected' || reason === 'room_expired') {
+        setError('La sala anterior expiró o se cerró por desconexión.');
+      }
+    };
+
     const bindSocketEvents = (socket: any) => {
       socket.off('action_error');
       socket.off('timer_update');
@@ -165,6 +189,9 @@ export function GameProvider({ children }: { children: ReactNode }) {
         localStorage.setItem('casino21_roomId', newRoomId);
         setRematchStatus(null);
       });
+
+      socket.off('room_closed', handleRoomClosed);
+      socket.on('room_closed', handleRoomClosed);
     };
 
     const setupSocket = async () => {
@@ -202,6 +229,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
         currentSocket.off('scoring_timeout');
         currentSocket.off('rematch_status');
         currentSocket.off('rematch_started');
+        currentSocket.off('room_closed', handleRoomClosed);
       }
       if (disconnectTimerRef.current) {
         clearTimeout(disconnectTimerRef.current);

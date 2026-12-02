@@ -662,13 +662,17 @@ export class DefaultActionValidator implements ActionValidator {
 
     const validActions: Action[] = [];
 
-    // Colocar
-    for (const card of player.hand) {
-      validActions.push({
-        type: 'colocar',
-        playerId,
-        cardId: card.id
-      });
+    // Colocar (solo si no tiene formaciones ni cartas cantadas pendientes)
+    const hasPendingFormation = state.board.formations.some(f => f.createdBy === playerId);
+    const hasPendingCanted = state.board.cantedCards.some(cc => cc.playerId === playerId);
+    if (!hasPendingFormation && !hasPendingCanted) {
+      for (const card of player.hand) {
+        validActions.push({
+          type: 'colocar',
+          playerId,
+          cardId: card.id
+        });
+      }
     }
 
     // Aumentar Formacion

@@ -1,9 +1,10 @@
 /**
  * Bot Player Module — Multi-Difficulty AI
  * 
- * Three difficulty levels with increasingly sophisticated strategies:
+ * Four difficulty levels with increasingly sophisticated strategies:
  * 
- * EASY:   Uses `getTimeoutAction()` — takes own formations, drops lowest card.
+ * EASY:   Takes own formations/canted Aces, performs simple 1-to-1 direct loose-card captures,
+ *         otherwise drops lowest non-Ace card (prevents 35+ card board pileups while staying beginner-friendly).
  * MEDIUM: Evaluates all valid actions with weighted heuristics.
  *         Prioritizes llevar > formar > formarPar > aumentar > cantar > colocar.
  *         Considers card values, board state, and basic opponent awareness.
@@ -11,6 +12,7 @@
  *         formation blocking, virado potential (clearing the board),
  *         card collection for majorities, high-value card targeting (10♦, 2♠, Aces),
  *         and opponent board awareness.
+ * EXPERT: Adds card counting / memory and aggressive multi-group & virado evaluation.
  */
 
 import type { GameState } from '../domain/game-state';
@@ -40,9 +42,33 @@ export const BOT_THINK_DELAY_MS = 1500;
 // Strategy functions
 // ─────────────────────────────────────────────
 
+const BOT_SLOW_COMPUTE_WARN_MS = 100;
+
+/**
+ * Picks the highest-scoring action that actually passes engine validation.
+ */
+function pickBestValidAction(
+  engine: DefaultGameEngine,
+  state: GameState,
+  playerId: string,
+  actions: Action[],
+  scoreFn: (action: Action) => number
+): Action {
+  const scored = actions.map(action => ({ action, score: scoreFn(action) }));
+  scored.sort((a, b) => b.score - a.score);
+
+  for (const entry of scored) {
+    if (engine.validateAction(state, entry.action).isValid) {
+      return entry.action;
+    }
+  }
+
+  return engine.getTimeoutAction(state, playerId);
+}
+
 /**
  * Returns the best action for the given difficulty.
- * Falls back to getTimeoutAction if something goes wrong.
+ * Always validates the chosen action and falls back to getTimeoutAction if anything goes wrong.
  */
 export function getBotAction(
   engine: DefaultGameEngine,
@@ -50,27 +76,102 @@ export function getBotAction(
   playerId: string,
   difficulty: BotDifficulty
 ): Action {
+  const t0 = performance.now();
+  let chosen: Action;
   try {
     switch (difficulty) {
       case 'easy':
-        return engine.getTimeoutAction(state, playerId);
+        chosen = getEasyAction(engine, state, playerId);
+        break;
 
       case 'medium':
-        return getMediumAction(engine, state, playerId);
+        chosen = getMediumAction(engine, state, playerId);
+        break;
 
       case 'hard':
-        return getHardAction(engine, state, playerId);
+        chosen = getHardAction(engine, state, playerId);
+        break;
 
       case 'expert':
-        return getExpertAction(engine, state, playerId);
+        chosen = getExpertAction(engine, state, playerId);
+        break;
 
       default:
-        return engine.getTimeoutAction(state, playerId);
+        chosen = getEasyAction(engine, state, playerId);
+        break;
+    }
+
+    if (!engine.validateAction(state, chosen).isValid) {
+      console.warn(`[Bot:${difficulty}] Acción elegida (${chosen.type}) no pasó validación, usando getTimeoutAction.`);
+      chosen = engine.getTimeoutAction(state, playerId);
     }
   } catch (err) {
     console.error(`Bot (${difficulty}) error, falling back to timeout action:`, err);
+    chosen = engine.getTimeoutAction(state, playerId);
+  } finally {
+    const elapsedMs = performance.now() - t0;
+    if (elapsedMs > BOT_SLOW_COMPUTE_WARN_MS) {
+      console.warn(
+        `[Bot:${difficulty}] Cálculo lento (${elapsedMs.toFixed(1)}ms) | board=${state.board.cards.length} formations=${state.board.formations.length}`
+      );
+    }
+  }
+
+  return chosen;
+}
+
+// ─────────────────────────────────────────────
+// EASY difficulty
+// ─────────────────────────────────────────────
+
+/**
+ * Beginner-friendly bot:
+ * 1. Takes own pending formations / canted Aces (mandatory).
+ * 2. Performs simple 1-to-1 direct captures against a matching loose card on the board
+ *    (no compound sums, no formations, no tactical trapping — keeps difficulty low while
+ *    preventing boards from endlessly piling up to 35+ loose cards).
+ * 3. Otherwise drops lowest non-Ace card.
+ */
+function getEasyAction(engine: DefaultGameEngine, state: GameState, playerId: string): Action {
+  const player = state.players.find(p => p.id === playerId);
+  if (!player || player.hand.length === 0) {
     return engine.getTimeoutAction(state, playerId);
   }
+
+  // Priority 1: Always fulfill mandatory own formation / own canted Ace takes
+  const hasOwnPendingFormation = state.board.formations.some(f => f.createdBy === playerId);
+  const hasOwnPendingCanted = state.board.cantedCards.some(cc => cc.playerId === playerId);
+  if (hasOwnPendingFormation || hasOwnPendingCanted) {
+    const mandatoryAction = engine.getTimeoutAction(state, playerId);
+    if (mandatoryAction.type === 'llevar' && engine.validateAction(state, mandatoryAction).isValid) {
+      return mandatoryAction;
+    }
+  }
+
+  // Priority 2: Simple 1-to-1 direct loose-card capture in O(H * B)
+  for (const handCard of player.hand) {
+    const directMatch = state.board.cards.find(boardCard =>
+      handCard.rank === 'A'
+        ? boardCard.rank === 'A'
+        : boardCard.value === handCard.value
+    );
+
+    if (directMatch) {
+      const candidate: LlevarAction = {
+        type: 'llevar',
+        playerId,
+        cardId: handCard.id,
+        boardCardIds: [directMatch.id],
+        formationIds: [],
+      };
+      if (engine.validateAction(state, candidate).isValid) {
+        return candidate;
+      }
+    }
+  }
+
+  // Priority 3: Drop lowest non-Ace card
+  return engine.getTimeoutAction(state, playerId);
 }
 
 // ─────────────────────────────────────────────
@@ -84,18 +185,9 @@ function getMediumAction(engine: DefaultGameEngine, state: GameState, playerId: 
   const player = state.players.find(p => p.id === playerId);
   if (!player) return engine.getTimeoutAction(state, playerId);
 
-  let bestAction: Action = validActions[0];
-  let bestScore = -Infinity;
-
-  for (const action of validActions) {
-    const score = scoreMediumAction(action, state, playerId);
-    if (score > bestScore) {
-      bestScore = score;
-      bestAction = action;
-    }
-  }
-
-  return bestAction;
+  return pickBestValidAction(engine, state, playerId, validActions, action =>
+    scoreMediumAction(action, state, playerId)
+  );
 }
 
 function scoreMediumAction(action: Action, state: GameState, playerId: string): number {
@@ -217,18 +309,9 @@ function getHardAction(engine: DefaultGameEngine, state: GameState, playerId: st
 
   const opponent = state.players.find(p => p.id !== playerId);
 
-  let bestAction: Action = validActions[0];
-  let bestScore = -Infinity;
-
-  for (const action of validActions) {
-    const score = scoreHardAction(action, state, playerId, opponent?.id);
-    if (score > bestScore) {
-      bestScore = score;
-      bestAction = action;
-    }
-  }
-
-  return bestAction;
+  return pickBestValidAction(engine, state, playerId, validActions, action =>
+    scoreHardAction(action, state, playerId, opponent?.id)
+  );
 }
 
 function scoreHardAction(action: Action, state: GameState, playerId: string, opponentId?: string): number {
@@ -433,18 +516,9 @@ function getExpertAction(engine: DefaultGameEngine, state: GameState, playerId: 
 
   const opponent = state.players.find(p => p.id !== playerId);
 
-  let bestAction: Action = validActions[0];
-  let bestScore = -Infinity;
-
-  for (const action of validActions) {
-    const score = scoreExpertAction(action, state, playerId, opponent?.id);
-    if (score > bestScore) {
-      bestScore = score;
-      bestAction = action;
-    }
-  }
-
-  return bestAction;
+  return pickBestValidAction(engine, state, playerId, validActions, action =>
+    scoreExpertAction(action, state, playerId, opponent?.id)
+  );
 }
 
 function scoreExpertAction(action: Action, state: GameState, playerId: string, opponentId?: string): number {

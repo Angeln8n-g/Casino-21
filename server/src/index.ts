@@ -30,6 +30,8 @@ import crypto from 'crypto';
 import type { BotDifficulty } from './bot/bot-player';
 import { Redis } from 'ioredis';
 import { RoomStore, RingBuffer, ChatMessage, Room } from './room-store';
+import { RoomLifecycleManager, getTurnToken } from './room-lifecycle';
+import { startEventLoopWatchdog } from './watchdog';
 import { MatchmakingStore, MatchmakingPlayer } from './matchmaking-store';
 import { sendPushToUser, PushPayload } from './web-push';
 import { initChampionshipTimers, handleChampionshipAdCompleted } from './championship-service';
@@ -55,10 +57,18 @@ const allowedOrigins = (process.env.CORS_ORIGINS || "http://localhost:3000,http:
 
 app.use(express.json()); // Habilitar parsing de JSON
 app.use(cors({ origin: allowedOrigins, methods: ["GET", "POST", "DELETE", "OPTIONS"] }));
+const roomStore = new RoomStore();
+const matchmakingStore = new MatchmakingStore();
+const roomLifecycle = new RoomLifecycleManager();
+const eventLoopWatchdog = startEventLoopWatchdog();
+
 app.get('/health', (_req, res) => {
   res.status(200).json({
     status: 'ok',
     uptimeSeconds: Math.round(process.uptime()),
+    eventLoopLagMs: eventLoopWatchdog.getMetrics(),
+    rooms: roomStore.getLocalStats(),
+    timers: roomLifecycle.getTimerCounts(),
   });
 });
 
@@ -605,14 +615,15 @@ io.use(async (socket, next) => {
   }
 });
 
-const roomStore = new RoomStore();
-const matchmakingStore = new MatchmakingStore();
-
 const socketToRoomMap = new Map<string, string>();
-const roomTimers = new Map<string, NodeJS.Timeout>();
-const scoringTimers = new Map<string, NodeJS.Timeout>();
 const rematchRequests = new Map<string, Set<string>>();
-const SCORING_TIMEOUT_MS = 60_000; // 1 minuto para que ambos presionen "continuar"
+const SCORING_TIMEOUT_MS = 60_000;          // 1 minuto para PvP en fase scoring
+const BOT_SCORING_TIMEOUT_MS = 180_000;     // 3 minutos máximo en scoring para salas Bot
+const BOT_DISCONNECT_GRACE_MS = 90_000;     // 90s de gracia al desconectarse en sala Bot
+const MAX_BOT_AFK_TIMEOUTS = 3;             // 3 timeouts consecutivos (90s AFK) cierran sala Bot
+const BOT_ROOM_IDLE_SWEEP_MS = 20 * 60_000; // 20 min inactividad en sala Bot
+const COMPLETED_ROOM_SWEEP_MS = 10 * 60_000; // 10 min tras finalizar partida
+const UNSTARTED_ROOM_SWEEP_MS = 15 * 60_000; // 15 min sala lobby sin iniciar
 
 let joinPub: Redis | null = null;
 let joinSub: Redis | null = null;
@@ -678,95 +689,243 @@ async function persistRoom(roomId: string, room: Room): Promise<void> {
 }
 
 async function closeRoom(roomId: string, reason: string = 'room_closed') {
+  roomLifecycle.clearAllTimers(roomId);
+  rematchRequests.delete(roomId);
+
   const room = await roomStore.get(roomId);
   if (!room) return;
 
-  const timer = roomTimers.get(roomId);
-  if (timer) {
-    clearTimeout(timer);
-    roomTimers.delete(roomId);
-  }
-
-  const sTimer = scoringTimers.get(roomId);
-  if (sTimer) {
-    clearTimeout(sTimer);
-    scoringTimers.delete(roomId);
-  }
-
-  room.players.forEach(p => socketToRoomMap.delete(p.socketId));
-  room.spectators.forEach(s => socketToRoomMap.delete(s.socketId));
+  room.players.forEach(p => {
+    if (p.socketId && p.socketId !== 'bot') {
+      socketToRoomMap.delete(p.socketId);
+    }
+  });
+  room.spectators.forEach(s => {
+    if (s.socketId) {
+      socketToRoomMap.delete(s.socketId);
+    }
+  });
   io.to(roomId).emit('room_closed', { roomId, reason });
   io.in(roomId).socketsLeave(roomId);
   await roomStore.delete(roomId);
   console.log(`Sala ${roomId} cerrada. Motivo: ${reason}`);
 }
 
-async function scheduleBotTurnIfNeeded(roomId: string, room: Room) {
-  if (!room.isBot || !room.state) return;
+async function closeExistingUserBotRooms(targetUserId: string, excludeRoomId?: string): Promise<void> {
+  if (!targetUserId) return;
+  const toClose: string[] = [];
+  for (const [existingRoomId, existingRoom] of roomStore.getLocalEntries().entries()) {
+    if (existingRoomId === excludeRoomId) continue;
+    if (
+      existingRoom.isBot &&
+      existingRoom.players.some(p => p.userId === targetUserId || p.playerId === targetUserId)
+    ) {
+      toClose.push(existingRoomId);
+    }
+  }
 
-  if (room.state.phase === 'scoring') {
-    const existingTimer = roomTimers.get(roomId);
-    if (existingTimer) clearTimeout(existingTimer);
+  for (const oldRoomId of toClose) {
+    await roomLifecycle.withRoomLock(oldRoomId, async () => {
+      await closeRoom(oldRoomId, 'replaced_by_new_bot_room');
+    });
+  }
+}
 
-    const timer = setTimeout(async () => {
-      const currentRoom = await roomStore.get(roomId);
-      if (!currentRoom || !currentRoom.state) return;
-      if (currentRoom.state.phase !== 'scoring') return;
+async function handlePostStateTransition(roomId: string, room: Room): Promise<void> {
+  if (!room.state) return;
 
-      const result = currentRoom.engine.markPlayerReady(currentRoom.state, BOT_USER_ID);
-      if (result.success && result.value) {
-        currentRoom.state = result.value;
-        await persistRoom(roomId, currentRoom);
-        broadcastGameState(roomId, currentRoom);
-
-        if (currentRoom.state.phase === 'completed') {
-          const t = roomTimers.get(roomId);
-          if (t) { clearTimeout(t); roomTimers.delete(roomId); }
-          saveMatchResult(roomId, currentRoom);
-        } else if (currentRoom.state.phase === 'playing') {
-          startTurnTimer(roomId, currentRoom);
-          scheduleBotTurnIfNeeded(roomId, currentRoom);
-        }
-      }
-    }, BOT_THINK_DELAY_MS * 2);
-
-    roomTimers.set(roomId, timer);
+  if (room.state.phase === 'completed') {
+    roomLifecycle.clearAllTimers(roomId);
+    await persistRoom(roomId, room);
+    broadcastGameState(roomId, room);
+    saveMatchResult(roomId, room);
     return;
   }
 
-  if (room.state.phase !== 'playing') return;
+  if (room.state.phase === 'scoring') {
+    roomLifecycle.clearTimer('turn', roomId);
+    roomLifecycle.clearTimer('bot', roomId);
+    await persistRoom(roomId, room);
+    broadcastGameState(roomId, room);
+    startScoringTimer(roomId, room);
+    scheduleBotTurnIfNeeded(roomId, room);
+    return;
+  }
+
+  // phase === 'playing'
+  roomLifecycle.clearTimer('scoring', roomId);
+  roomLifecycle.clearTimer('bot', roomId);
+  await startTurnTimer(roomId, room);
+  broadcastGameState(roomId, room);
+  scheduleBotTurnIfNeeded(roomId, room);
+}
+
+/**
+ * Executes an automated turn (Bot AI or Human Timeout) with multi-level recovery:
+ * 1. Primary action (getBotAction or getTimeoutAction)
+ * 2. Fallback to getTimeoutAction (when primary was bot AI)
+ * 3. Fallback to first valid action from getValidActions
+ * 4. If every candidate fails (corrupted/impossible state), cleanly closes bot rooms instead of freezing.
+ */
+async function executeAutomatedTurn(
+  roomId: string,
+  room: Room,
+  playerId: string,
+  source: 'bot' | 'timeout'
+): Promise<boolean> {
+  if (!room.state || room.state.phase !== 'playing') return false;
+
+  const difficulty: BotDifficulty = room.botDifficulty || 'easy';
+  const attempted = new Set<string>();
+  const actionKey = (a: Action) => JSON.stringify(a);
+
+  const tryPlay = (candidate: Action | null | undefined, label: string): boolean => {
+    if (!candidate) return false;
+    const key = actionKey(candidate);
+    if (attempted.has(key)) return false;
+    attempted.add(key);
+
+    try {
+      const result = room.engine.playCard(room.state!, candidate);
+      if (result.success && result.value) {
+        room.state = result.value;
+        return true;
+      }
+      console.warn(
+        `[AutoTurn:${source}] Acción rechazada (${label}, type=${candidate.type}) en sala ${roomId}: ${(result as any).error}`
+      );
+    } catch (err) {
+      console.error(`[AutoTurn:${source}] Excepción aplicando acción (${label}) en sala ${roomId}:`, err);
+    }
+    return false;
+  };
+
+  let played = false;
+
+  try {
+    const primaryAction =
+      source === 'bot'
+        ? getBotAction(room.engine, room.state, playerId, difficulty)
+        : room.engine.getTimeoutAction(room.state, playerId);
+    played = tryPlay(primaryAction, source === 'bot' ? `bot:${difficulty}` : 'timeout');
+  } catch (err) {
+    console.error(`[AutoTurn:${source}] Excepción generando acción primaria en sala ${roomId}:`, err);
+  }
+
+  if (!played && source === 'bot') {
+    try {
+      const timeoutFallback = room.engine.getTimeoutAction(room.state, playerId);
+      played = tryPlay(timeoutFallback, 'timeout-fallback');
+    } catch (err) {
+      console.error(`[AutoTurn:${source}] Excepción en timeout-fallback para sala ${roomId}:`, err);
+    }
+  }
+
+  if (!played) {
+    try {
+      const candidates = room.engine.getValidActions(room.state, playerId);
+      for (const candidate of candidates) {
+        if (tryPlay(candidate, 'valid-actions-fallback')) {
+          played = true;
+          break;
+        }
+      }
+    } catch (err) {
+      console.error(`[AutoTurn:${source}] Excepción en getValidActions fallback para sala ${roomId}:`, err);
+    }
+  }
+
+  if (played) {
+    await handlePostStateTransition(roomId, room);
+    return true;
+  }
+
+  console.error(
+    `[AutoTurn:${source}] CRÍTICO: No se pudo recuperar turno en sala ${roomId} (isBot=${!!room.isBot}, player=${playerId}, board=${room.state.board.cards.length}, formations=${room.state.board.formations.length}).`
+  );
+  if (room.isBot) {
+    await closeRoom(roomId, 'bot_turn_recovery_failed');
+  } else {
+    roomLifecycle.clearTimer('turn', roomId);
+  }
+  return false;
+}
+
+async function resumeBotRoomIfPaused(roomId: string, room: Room): Promise<void> {
+  if (!room.isBot || !room.pausedDueToDisconnect) return;
+
+  roomLifecycle.clearTimer('botDisconnect', roomId);
+  room.pausedDueToDisconnect = false;
+  room.disconnectedAt = undefined;
+  await persistRoom(roomId, room);
+  console.log(`[BotRoom] Sala ${roomId} reanudada tras reconexión del jugador.`);
+
+  if (!room.state) return;
+  if (room.state.phase === 'playing') {
+    await startTurnTimer(roomId, room);
+    scheduleBotTurnIfNeeded(roomId, room);
+  } else if (room.state.phase === 'scoring') {
+    startScoringTimer(roomId, room);
+    scheduleBotTurnIfNeeded(roomId, room);
+  }
+}
+
+async function scheduleBotTurnIfNeeded(roomId: string, room: Room) {
+  if (!room.isBot || !room.state || room.pausedDueToDisconnect) {
+    roomLifecycle.clearTimer('bot', roomId);
+    return;
+  }
+
+  const expectedToken = getTurnToken(room.state);
+
+  if (room.state.phase === 'scoring') {
+    const alreadyReady = (room.state.readyForNextRound ?? []).includes(BOT_USER_ID);
+    if (alreadyReady) return;
+
+    roomLifecycle.scheduleTimer('bot', roomId, BOT_THINK_DELAY_MS * 2, async () => {
+      await roomLifecycle.withRoomLock(roomId, async () => {
+        const currentRoom = await roomStore.get(roomId);
+        if (!currentRoom || !currentRoom.state || currentRoom.pausedDueToDisconnect) return;
+        if (currentRoom.state.phase !== 'scoring') return;
+        if (getTurnToken(currentRoom.state) !== expectedToken) return;
+
+        const result = currentRoom.engine.markPlayerReady(currentRoom.state, BOT_USER_ID);
+        if (result.success && result.value) {
+          currentRoom.state = result.value;
+          if (currentRoom.state.phase === 'scoring') {
+            await persistRoom(roomId, currentRoom);
+            broadcastGameState(roomId, currentRoom);
+          } else {
+            await handlePostStateTransition(roomId, currentRoom);
+          }
+        }
+      });
+    });
+    return;
+  }
+
+  if (room.state.phase !== 'playing') {
+    roomLifecycle.clearTimer('bot', roomId);
+    return;
+  }
 
   const currentPlayer = room.state.players[room.state.currentTurnPlayerIndex];
   if (currentPlayer && currentPlayer.id === BOT_USER_ID) {
-    const timer = setTimeout(async () => {
-      const currentRoom = await roomStore.get(roomId);
-      if (!currentRoom || !currentRoom.state) return;
-      if (currentRoom.state.phase !== 'playing') return;
-      const difficulty: BotDifficulty = currentRoom.botDifficulty || 'easy';
-      const action = getBotAction(currentRoom.engine, currentRoom.state, BOT_USER_ID, difficulty);
-      if (action) {
-        const result = currentRoom.engine.playCard(currentRoom.state, action);
-        if (result.success) {
-          currentRoom.state = result.value;
-          await persistRoom(roomId, currentRoom);
-          broadcastGameState(roomId, currentRoom);
-          if (currentRoom.state.phase === 'completed') {
-            const t = roomTimers.get(roomId);
-            if (t) { clearTimeout(t); roomTimers.delete(roomId); }
-            saveMatchResult(roomId, currentRoom);
-          } else if (currentRoom.state.phase === 'scoring') {
-            const t = roomTimers.get(roomId);
-            if (t) { clearTimeout(t); roomTimers.delete(roomId); }
-            scheduleBotTurnIfNeeded(roomId, currentRoom);
-          } else {
-            startTurnTimer(roomId, currentRoom);
-            scheduleBotTurnIfNeeded(roomId, currentRoom);
-          }
-        }
-      }
-    }, BOT_THINK_DELAY_MS);
+    roomLifecycle.scheduleTimer('bot', roomId, BOT_THINK_DELAY_MS, async () => {
+      await roomLifecycle.withRoomLock(roomId, async () => {
+        const currentRoom = await roomStore.get(roomId);
+        if (!currentRoom || !currentRoom.state || currentRoom.pausedDueToDisconnect) return;
+        if (currentRoom.state.phase !== 'playing') return;
+        if (getTurnToken(currentRoom.state) !== expectedToken) return;
 
-    roomTimers.set(roomId, timer);
+        const activePlayer = currentRoom.state.players[currentRoom.state.currentTurnPlayerIndex];
+        if (!activePlayer || activePlayer.id !== BOT_USER_ID) return;
+
+        await executeAutomatedTurn(roomId, currentRoom, BOT_USER_ID, 'bot');
+      });
+    });
+  } else {
+    roomLifecycle.clearTimer('bot', roomId);
   }
 }
 
@@ -1114,6 +1273,9 @@ io.on('connection', async (socket) => {
       return;
     }
 
+    // Cerrar cualquier sala Bot anterior de este usuario para evitar salas zombis acumuladas
+    await closeExistingUserBotRooms(userId);
+
     const botName = BOT_NAMES[difficulty];
     const roomId = crypto.randomBytes(3).toString('hex').toUpperCase();
 
@@ -1130,7 +1292,10 @@ io.on('connection', async (socket) => {
       betAmount: 0,
       prizePool: 0,
       isBot: true,
-      botDifficulty: difficulty
+      botDifficulty: difficulty,
+      createdAt: Date.now(),
+      consecutiveHumanTimeouts: 0,
+      pausedDueToDisconnect: false,
     };
 
     await persistRoom(roomId, room);
@@ -1145,9 +1310,7 @@ io.on('connection', async (socket) => {
       (room.state!.players[0] as any).id = userId;
       (room.state!.players[1] as any).id = BOT_USER_ID;
 
-      await persistRoom(roomId, room);
-
-      startTurnTimer(roomId, room);
+      await startTurnTimer(roomId, room);
       broadcastGameState(roomId, room);
       scheduleBotTurnIfNeeded(roomId, room);
     }
@@ -1551,46 +1714,57 @@ io.on('connection', async (socket) => {
   });
 
   socket.on('request_game_state', async ({ roomId }: { roomId: string }) => {
-    const room = await roomStore.get(roomId);
-    if (!room || !room.state) return;
+    if (typeof roomId !== 'string' || roomId.trim().length === 0) return;
 
-    const isPlayer = room.players?.some((p: any) => p.userId === userId);
-    const isSpectator = room.spectators?.some((s: any) => s.userId === userId);
-    if (!isPlayer && !isSpectator) return;
+    await roomLifecycle.withRoomLock(roomId, async () => {
+      const room = await roomStore.get(roomId);
+      if (!room || !room.state) {
+        socket.emit('room_closed', { roomId, reason: 'room_expired' });
+        return;
+      }
 
-    socket.join(roomId);
-    socketToRoomMap.set(socket.id, roomId);
+      const isPlayer = room.players?.some((p: any) => p.userId === userId);
+      const isSpectator = room.spectators?.some((s: any) => s.userId === userId);
+      if (!isPlayer && !isSpectator) return;
 
-    if (isSpectator) {
-      const spectatorEntry = room.spectators?.find((s: any) => s.userId === userId);
-      if (spectatorEntry) {
-        spectatorEntry.socketId = socket.id;
+      socket.join(roomId);
+      socketToRoomMap.set(socket.id, roomId);
+
+      if (isSpectator) {
+        const spectatorEntry = room.spectators?.find((s: any) => s.userId === userId);
+        if (spectatorEntry) {
+          spectatorEntry.socketId = socket.id;
+          await persistRoom(roomId, room);
+        }
+        const spectatorSafeState: GameState = JSON.parse(JSON.stringify(room.state));
+        spectatorSafeState.players.forEach((statePlayer: any) => {
+          statePlayer.hand = Array.from({ length: statePlayer.hand.length }).map((_, i) => ({
+            id: `hidden_${statePlayer.id}_${i}`, rank: '?', suit: 'hidden', value: 0
+          }));
+        });
+        io.to(socket.id).emit('game_state_update', spectatorSafeState);
+        return;
+      }
+
+      const playerEntry = room.players.find((p: any) => p.userId === userId);
+      if (playerEntry) {
+        playerEntry.socketId = socket.id;
         await persistRoom(roomId, room);
       }
-      const spectatorSafeState: GameState = JSON.parse(JSON.stringify(room.state));
-      spectatorSafeState.players.forEach((statePlayer: any) => {
-        statePlayer.hand = Array.from({ length: statePlayer.hand.length }).map((_, i) => ({
-          id: `hidden_${statePlayer.id}_${i}`, rank: '?', suit: 'hidden', value: 0
-        }));
-      });
-      io.to(socket.id).emit('game_state_update', spectatorSafeState);
-      return;
-    }
 
-    const playerEntry = room.players.find((p: any) => p.userId === userId);
-    if (playerEntry) {
-      playerEntry.socketId = socket.id;
-      await persistRoom(roomId, room);
-    }
-    const safeState: GameState = JSON.parse(JSON.stringify(room.state));
-    safeState.players.forEach((statePlayer: any) => {
-      if (playerEntry && statePlayer.id !== playerEntry.playerId) {
-        statePlayer.hand = Array.from({ length: statePlayer.hand.length }).map((_, i) => ({
-          id: `hidden_${statePlayer.id}_${i}`, rank: '?', suit: 'hidden', value: 0
-        }));
-      }
+      // Si era una sala Bot pausada por desconexión, reanudar timers ahora
+      await resumeBotRoomIfPaused(roomId, room);
+
+      const safeState: GameState = JSON.parse(JSON.stringify(room.state));
+      safeState.players.forEach((statePlayer: any) => {
+        if (playerEntry && statePlayer.id !== playerEntry.playerId) {
+          statePlayer.hand = Array.from({ length: statePlayer.hand.length }).map((_, i) => ({
+            id: `hidden_${statePlayer.id}_${i}`, rank: '?', suit: 'hidden', value: 0
+          }));
+        }
+      });
+      io.to(socket.id).emit('game_state_update', safeState);
     });
-    io.to(socket.id).emit('game_state_update', safeState);
   });
 
   socket.on('cancel_room', async ({ roomId, reason }: { roomId: string, reason?: string }) => {
@@ -1677,159 +1851,166 @@ io.on('connection', async (socket) => {
         roomId = activeRoomInfo.roomId;
         socketToRoomMap.set(socket.id, roomId);
         socket.join(roomId);
-        const pEntry = activeRoomInfo.room.players.find((p: any) => p.userId === userId);
-        if (pEntry) {
-          pEntry.socketId = socket.id;
-          await persistRoom(roomId, activeRoomInfo.room);
-        }
       }
     }
     if (!roomId) return;
-    const room = await roomStore.get(roomId);
-    if (!room || !room.state) return;
 
-    if (action.playerId !== userId) {
-      socket.emit('action_error', 'Intento de falsificación de identidad');
-      return;
-    }
+    const targetRoomId = roomId;
+    await roomLifecycle.withRoomLock(targetRoomId, async () => {
+      const room = await roomStore.get(targetRoomId);
+      if (!room || !room.state) return;
 
-    const result = room.engine.playCard(room.state, action);
-
-    if (result.success) {
-      room.state = result.value;
-      await persistRoom(roomId, room);
-      broadcastGameState(roomId, room);
-
-      if (room.state.phase === 'completed') {
-        const timer = roomTimers.get(roomId);
-        if (timer) { clearTimeout(timer); roomTimers.delete(roomId); }
-        const sTimer = scoringTimers.get(roomId);
-        if (sTimer) { clearTimeout(sTimer); scoringTimers.delete(roomId); }
-        saveMatchResult(roomId, room);
-      } else if (room.state.phase === 'scoring') {
-        const timer = roomTimers.get(roomId);
-        if (timer) { clearTimeout(timer); roomTimers.delete(roomId); }
-        startScoringTimer(roomId, room);
-        scheduleBotTurnIfNeeded(roomId, room);
-      } else {
-        startTurnTimer(roomId, room);
-        scheduleBotTurnIfNeeded(roomId, room);
+      const pEntry = room.players.find((p: any) => p.userId === userId);
+      if (pEntry && pEntry.socketId !== socket.id) {
+        pEntry.socketId = socket.id;
       }
-    } else {
-      socket.emit('action_error', (result as any).error || 'Acción inválida');
-    }
+
+      if (action.playerId !== userId) {
+        socket.emit('action_error', 'Intento de falsificación de identidad');
+        return;
+      }
+
+      if (room.isBot && room.pausedDueToDisconnect) {
+        roomLifecycle.clearTimer('botDisconnect', targetRoomId);
+        room.pausedDueToDisconnect = false;
+        room.disconnectedAt = undefined;
+      }
+
+      const result = room.engine.playCard(room.state, action);
+
+      if (result.success) {
+        room.state = result.value;
+        room.consecutiveHumanTimeouts = 0;
+        await handlePostStateTransition(targetRoomId, room);
+      } else {
+        socket.emit('action_error', (result as any).error || 'Acción inválida');
+      }
+    });
   });
 
   socket.on('abandon_match', async ({ roomId }) => {
-    const room = await roomStore.get(roomId);
-    if (!room || !room.state || room.state.phase === 'completed') return;
+    if (typeof roomId !== 'string' || roomId.trim().length === 0) return;
 
-    const abandonerIndex = room.players.findIndex(p => p.socketId === socket.id);
-    if (abandonerIndex === -1) return;
+    await roomLifecycle.withRoomLock(roomId, async () => {
+      const room = await roomStore.get(roomId);
+      if (!room || !room.state || room.state.phase === 'completed') return;
 
-    const abandoner = room.players[abandonerIndex];
+      const abandonerIndex = room.players.findIndex(p => p.socketId === socket.id || p.userId === userId);
+      if (abandonerIndex === -1) return;
 
-    let winningTeamOrPlayer: string | undefined;
-    if (room.maxPlayers === 4) {
-      winningTeamOrPlayer = abandoner.team === 1 ? 't2' : 't1';
-    } else {
-      const opponent = room.players.find(p => p.userId !== abandoner.userId);
-      if (opponent) winningTeamOrPlayer = opponent.userId;
-    }
+      const abandoner = room.players[abandonerIndex];
 
-    if (!winningTeamOrPlayer) return;
+      let winningTeamOrPlayer: string | undefined;
+      if (room.maxPlayers === 4) {
+        winningTeamOrPlayer = abandoner.team === 1 ? 't2' : 't1';
+      } else {
+        const opponent = room.players.find(p => p.userId !== abandoner.userId);
+        if (opponent) winningTeamOrPlayer = opponent.userId;
+      }
 
-    room.state = {
-      ...room.state,
-      phase: 'completed',
-      winnerId: winningTeamOrPlayer
-    };
+      if (!winningTeamOrPlayer) return;
 
-    await persistRoom(roomId, room);
+      roomLifecycle.clearAllTimers(roomId);
 
-    saveMatchResult(roomId, room);
+      room.state = {
+        ...room.state,
+        phase: 'completed',
+        winnerId: winningTeamOrPlayer
+      };
 
-    const prizePool = room.prizePool || 0;
-    const coinsEarned = room.maxPlayers === 4 ? Math.floor(prizePool / 2) : prizePool;
-    const eloEarned = 25;
+      await persistRoom(roomId, room);
+      saveMatchResult(roomId, room);
 
-    io.to(roomId).emit('match_abandoned', {
-      winnerId: winningTeamOrPlayer,
-      coinsEarned,
-      eloEarned
+      const prizePool = room.prizePool || 0;
+      const coinsEarned = room.maxPlayers === 4 ? Math.floor(prizePool / 2) : prizePool;
+      const eloEarned = 25;
+
+      io.to(roomId).emit('match_abandoned', {
+        winnerId: winningTeamOrPlayer,
+        coinsEarned,
+        eloEarned
+      });
     });
   });
 
   socket.on('continue_round', async () => {
-    const roomId = socketToRoomMap.get(socket.id);
-    if (!roomId) return;
-    const room = await roomStore.get(roomId);
-    if (!room || !room.state || room.state.phase !== 'scoring') return;
-
-    const result = room.engine.markPlayerReady(room.state, userId);
-    if (result.success && result.value) {
-      room.state = result.value;
-      await persistRoom(roomId, room);
-
-      if (room.state.phase === 'completed') {
-        const timer = roomTimers.get(roomId);
-        if (timer) { clearTimeout(timer); roomTimers.delete(roomId); }
-        const sTimer = scoringTimers.get(roomId);
-        if (sTimer) { clearTimeout(sTimer); scoringTimers.delete(roomId); }
-        broadcastGameState(roomId, room);
-        saveMatchResult(roomId, room);
-      } else if (room.state.phase === 'playing') {
-        const sTimer = scoringTimers.get(roomId);
-        if (sTimer) { clearTimeout(sTimer); scoringTimers.delete(roomId); }
-        startTurnTimer(roomId, room);
-        broadcastGameState(roomId, room);
-        scheduleBotTurnIfNeeded(roomId, room);
-      } else {
-        // Sigue en scoring (el oponente aún no presionó continuar)
-        // El scoringTimer sigue corriendo — no lo cancelamos aquí
-        broadcastGameState(roomId, room);
+    let roomId = socketToRoomMap.get(socket.id);
+    if (!roomId && userId) {
+      const activeRoomInfo = await getUserActiveRoom(userId);
+      if (activeRoomInfo) {
+        roomId = activeRoomInfo.roomId;
+        socketToRoomMap.set(socket.id, roomId);
+        socket.join(roomId);
       }
     }
+    if (!roomId) return;
+
+    const targetRoomId = roomId;
+    await roomLifecycle.withRoomLock(targetRoomId, async () => {
+      const room = await roomStore.get(targetRoomId);
+      if (!room || !room.state || room.state.phase !== 'scoring') return;
+
+      if (room.isBot && room.pausedDueToDisconnect) {
+        roomLifecycle.clearTimer('botDisconnect', targetRoomId);
+        room.pausedDueToDisconnect = false;
+        room.disconnectedAt = undefined;
+      }
+
+      const result = room.engine.markPlayerReady(room.state, userId);
+      if (result.success && result.value) {
+        room.state = result.value;
+        room.consecutiveHumanTimeouts = 0;
+
+        if (room.state.phase === 'scoring') {
+          await persistRoom(targetRoomId, room);
+          broadcastGameState(targetRoomId, room);
+        } else {
+          await handlePostStateTransition(targetRoomId, room);
+        }
+      }
+    });
   });
 
   socket.on('claim_round_victory', async ({ roomId }: { roomId: string }) => {
-    const room = await roomStore.get(roomId);
-    if (!room?.state || room.state.phase !== 'scoring') return;
+    if (typeof roomId !== 'string' || roomId.trim().length === 0) return;
 
-    const requester = room.players.find(p => p.userId === userId);
-    if (!requester) return;
+    await roomLifecycle.withRoomLock(roomId, async () => {
+      const room = await roomStore.get(roomId);
+      if (!room?.state || room.state.phase !== 'scoring') return;
 
-    const readyList = room.state.readyForNextRound ?? [];
-    const alreadyReady = readyList.includes(userId);
-    const opponentNotReady = room.players.some(
-      p => p.userId !== userId && !readyList.includes(p.userId)
-    );
+      const requester = room.players.find(p => p.userId === userId);
+      if (!requester) return;
 
-    if (!alreadyReady || !opponentNotReady) {
-      socket.emit('error', 'No puedes reclamar victoria en este momento.');
-      return;
-    }
+      const readyList = room.state.readyForNextRound ?? [];
+      const alreadyReady = readyList.includes(userId);
+      const opponentNotReady = room.players.some(
+        p => p.userId !== userId && !readyList.includes(p.userId)
+      );
 
-    // Cancelar el scoring timer
-    const sTimer = scoringTimers.get(roomId);
-    if (sTimer) { clearTimeout(sTimer); scoringTimers.delete(roomId); }
+      if (!alreadyReady || !opponentNotReady) {
+        socket.emit('error', 'No puedes reclamar victoria en este momento.');
+        return;
+      }
 
-    // Declarar al solicitante como ganador (abandono del oponente)
-    room.state = { ...room.state, phase: 'completed', winnerId: userId };
-    await persistRoom(roomId, room);
-    saveMatchResult(roomId, room);
+      roomLifecycle.clearAllTimers(roomId);
 
-    const prizePool = room.prizePool || 0;
-    const coinsEarned = room.maxPlayers === 4 ? Math.floor(prizePool / 2) : prizePool;
-    const eloEarned = 25;
+      // Declarar al solicitante como ganador (abandono del oponente)
+      room.state = { ...room.state, phase: 'completed', winnerId: userId };
+      await persistRoom(roomId, room);
+      saveMatchResult(roomId, room);
 
-    io.to(roomId).emit('match_abandoned', {
-      winnerId: userId,
-      coinsEarned,
-      eloEarned
+      const prizePool = room.prizePool || 0;
+      const coinsEarned = room.maxPlayers === 4 ? Math.floor(prizePool / 2) : prizePool;
+      const eloEarned = 25;
+
+      io.to(roomId).emit('match_abandoned', {
+        winnerId: userId,
+        coinsEarned,
+        eloEarned
+      });
+
+      console.log(`[ScoringTimeout] ${requester.name} reclamó victoria por abandono en sala ${roomId}`);
     });
-
-    console.log(`[ScoringTimeout] ${requester.name} reclamó victoria por abandono en sala ${roomId}`);
   });
 
   socket.on('send_message', async ({ roomId, text }: { roomId: string, text: string }) => {
@@ -1907,6 +2088,10 @@ io.on('connection', async (socket) => {
     if (room.isBot) {
       const difficulty = room.botDifficulty || 'easy';
       const botName = BOT_NAMES[difficulty];
+
+      // Cerrar la sala bot anterior antes de abrir la revancha
+      await closeExistingUserBotRooms(userId);
+
       const newRoomId = crypto.randomBytes(3).toString('hex').toUpperCase();
 
       const newRoom: Room = {
@@ -1922,7 +2107,10 @@ io.on('connection', async (socket) => {
         betAmount: 0,
         prizePool: 0,
         isBot: true,
-        botDifficulty: difficulty
+        botDifficulty: difficulty,
+        createdAt: Date.now(),
+        consecutiveHumanTimeouts: 0,
+        pausedDueToDisconnect: false,
       };
 
       await persistRoom(newRoomId, newRoom);
@@ -1938,9 +2126,7 @@ io.on('connection', async (socket) => {
         (newRoom.state!.players[0] as any).id = userId;
         (newRoom.state!.players[1] as any).id = BOT_USER_ID;
 
-        await persistRoom(newRoomId, newRoom);
-
-        startTurnTimer(newRoomId, newRoom);
+        await startTurnTimer(newRoomId, newRoom);
         broadcastGameState(newRoomId, newRoom);
         scheduleBotTurnIfNeeded(newRoomId, newRoom);
       }
@@ -2120,33 +2306,66 @@ io.on('connection', async (socket) => {
     socketToRoomMap.delete(socket.id);
     actionTimestamps.delete(socket.id);
     if (roomId) {
-      const room = await roomStore.get(roomId);
-      if (!room) return;
+      await roomLifecycle.withRoomLock(roomId, async () => {
+        const room = await roomStore.get(roomId);
+        if (!room) return;
 
-      const spectatorIndex = room.spectators.findIndex(s => s.socketId === socket.id);
-      if (spectatorIndex !== -1) {
-        room.spectators.splice(spectatorIndex, 1);
-        await persistRoom(roomId, room);
-        console.log(`Espectador ${socket.id} eliminado de sala ${roomId}`);
-        return;
-      }
-
-      io.to(roomId).emit('player_disconnected', {
-        userId: userId,
-        message: 'El oponente se ha desconectado. Esperando reconexión...'
-      });
-      if (!room.state) {
-        if (room.isTournament) {
-          room.players = room.players.filter(p => p.userId !== userId);
+        const spectatorIndex = room.spectators.findIndex(s => s.socketId === socket.id);
+        if (spectatorIndex !== -1) {
+          room.spectators.splice(spectatorIndex, 1);
           await persistRoom(roomId, room);
-          await handlePlayerLeftTournamentWait(io, roomStore, roomId, userId);
-          console.log(`[Torneo] Jugador ${userId} salió de sala de torneo ${roomId} antes de iniciar. Sala preservada.`);
-        } else {
-          await closeRoom(roomId, 'creator_disconnected');
+          console.log(`Espectador ${socket.id} eliminado de sala ${roomId}`);
+          return;
         }
-      } else {
-        await persistRoom(roomId, room);
-      }
+
+        // Salas Bot: pausar inmediatamente cuando el jugador humano pierde conexión
+        // y cerrar automáticamente tras 90s de gracia si no reconecta (evita partidas fantasma).
+        if (room.isBot) {
+          const remainingUserSockets = userId ? connectedUsers.get(userId) : undefined;
+          if (remainingUserSockets && remainingUserSockets.size > 0) {
+            return;
+          }
+
+          if (!room.state || room.state.phase === 'completed') {
+            await closeRoom(roomId, 'human_disconnected');
+            return;
+          }
+
+          roomLifecycle.clearTimer('turn', roomId);
+          roomLifecycle.clearTimer('bot', roomId);
+          roomLifecycle.clearTimer('scoring', roomId);
+          room.pausedDueToDisconnect = true;
+          room.disconnectedAt = Date.now();
+          await persistRoom(roomId, room);
+
+          console.log(`[BotRoom] Humano desconectado en sala ${roomId}. Pausando partida (${BOT_DISCONNECT_GRACE_MS / 1000}s de gracia).`);
+          roomLifecycle.scheduleTimer('botDisconnect', roomId, BOT_DISCONNECT_GRACE_MS, async () => {
+            await roomLifecycle.withRoomLock(roomId, async () => {
+              const currentRoom = await roomStore.get(roomId);
+              if (!currentRoom || !currentRoom.isBot || !currentRoom.pausedDueToDisconnect) return;
+              await closeRoom(roomId, 'human_disconnected');
+            });
+          });
+          return;
+        }
+
+        io.to(roomId).emit('player_disconnected', {
+          userId: userId,
+          message: 'El oponente se ha desconectado. Esperando reconexión...'
+        });
+        if (!room.state) {
+          if (room.isTournament) {
+            room.players = room.players.filter(p => p.userId !== userId);
+            await persistRoom(roomId, room);
+            await handlePlayerLeftTournamentWait(io, roomStore, roomId, userId);
+            console.log(`[Torneo] Jugador ${userId} salió de sala de torneo ${roomId} antes de iniciar. Sala preservada.`);
+          } else {
+            await closeRoom(roomId, 'creator_disconnected');
+          }
+        } else {
+          await persistRoom(roomId, room);
+        }
+      });
     }
   });
 
@@ -2172,99 +2391,114 @@ io.on('connection', async (socket) => {
 });
 
 async function startTurnTimer(roomId: string, room: Room) {
-  const existingTimer = roomTimers.get(roomId);
-  if (existingTimer) clearTimeout(existingTimer);
+  roomLifecycle.clearTimer('turn', roomId);
+
+  if (!room.state || room.state.phase !== 'playing' || room.pausedDueToDisconnect) {
+    return;
+  }
 
   room.lastActionTime = Date.now();
   await persistRoom(roomId, room);
 
-  const timer = setTimeout(async () => {
-    const currentRoom = await roomStore.get(roomId);
-    if (!currentRoom || !currentRoom.state || currentRoom.state.phase !== 'playing') {
-      roomTimers.delete(roomId);
-      return;
-    }
+  const expectedToken = getTurnToken(room.state);
 
-    const elapsed = Date.now() - (currentRoom.lastActionTime || Date.now());
-    const remaining = Math.max(0, TURN_TIME_LIMIT_MS - elapsed);
-
-    if (remaining > 0) {
-      startTurnTimer(roomId, currentRoom);
-      return;
-    }
-
-    const currentPlayerIndex = currentRoom.state.currentTurnPlayerIndex;
-    const currentPlayer = currentRoom.state.players[currentPlayerIndex];
-    if (!currentPlayer || !Array.isArray(currentPlayer.hand)) {
-      roomTimers.delete(roomId);
-      return;
-    }
-
-    if (currentPlayer.hand.length === 0) {
-      (currentRoom.state as any).currentTurnPlayerIndex = (currentRoom.state.currentTurnPlayerIndex + 1) % currentRoom.state.players.length;
-      await persistRoom(roomId, currentRoom);
-      startTurnTimer(roomId, currentRoom);
-      broadcastGameState(roomId, currentRoom);
-      return;
-    }
-
-    try {
-      const action = currentRoom.engine.getTimeoutAction(currentRoom.state, currentPlayer.id);
-      const result = currentRoom.engine.playCard(currentRoom.state, action);
-      if (result.success) {
-        currentRoom.state = result.value;
-        await persistRoom(roomId, currentRoom);
-        if (currentRoom.state.phase === 'completed') {
-          roomTimers.delete(roomId);
-          saveMatchResult(roomId, currentRoom);
-        } else {
-          startTurnTimer(roomId, currentRoom);
-          scheduleBotTurnIfNeeded(roomId, currentRoom);
-        }
-        broadcastGameState(roomId, currentRoom);
-      } else {
-        console.error(`Error al aplicar jugada automática por timeout:`, (result as any).error);
-        roomTimers.delete(roomId);
+  roomLifecycle.scheduleTimer('turn', roomId, TURN_TIME_LIMIT_MS, async () => {
+    await roomLifecycle.withRoomLock(roomId, async () => {
+      const currentRoom = await roomStore.get(roomId);
+      if (!currentRoom || !currentRoom.state || currentRoom.state.phase !== 'playing') {
+        return;
       }
-    } catch (error) {
-      console.error('Excepción al generar o aplicar jugada por timeout:', error);
-      roomTimers.delete(roomId);
-    }
-  }, TURN_TIME_LIMIT_MS);
+      if (currentRoom.pausedDueToDisconnect) {
+        return;
+      }
+      if (getTurnToken(currentRoom.state) !== expectedToken) {
+        return;
+      }
 
-  roomTimers.set(roomId, timer);
+      const elapsed = Date.now() - (currentRoom.lastActionTime || Date.now());
+      const remaining = Math.max(0, TURN_TIME_LIMIT_MS - elapsed);
+
+      if (remaining > 500) {
+        await startTurnTimer(roomId, currentRoom);
+        return;
+      }
+
+      const currentPlayerIndex = currentRoom.state.currentTurnPlayerIndex;
+      const currentPlayer = currentRoom.state.players[currentPlayerIndex];
+      if (!currentPlayer || !Array.isArray(currentPlayer.hand)) {
+        return;
+      }
+
+      // En salas Bot, cerrar automáticamente tras 3 timeouts consecutivos del humano (90s AFK)
+      if (currentRoom.isBot && currentPlayer.id !== BOT_USER_ID) {
+        currentRoom.consecutiveHumanTimeouts = (currentRoom.consecutiveHumanTimeouts || 0) + 1;
+        if (currentRoom.consecutiveHumanTimeouts >= MAX_BOT_AFK_TIMEOUTS) {
+          console.log(
+            `[BotRoom] Sala ${roomId} cerrada por AFK (${currentRoom.consecutiveHumanTimeouts} timeouts consecutivos del humano).`
+          );
+          await closeRoom(roomId, 'afk_timeout');
+          return;
+        }
+      }
+
+      if (currentPlayer.hand.length === 0) {
+        (currentRoom.state as any).currentTurnPlayerIndex = (currentRoom.state.currentTurnPlayerIndex + 1) % currentRoom.state.players.length;
+        await handlePostStateTransition(roomId, currentRoom);
+        return;
+      }
+
+      await executeAutomatedTurn(roomId, currentRoom, currentPlayer.id, 'timeout');
+    });
+  });
 }
 
 async function startScoringTimer(roomId: string, room: Room) {
-  // Solo para partidas humano vs humano (no bots)
-  if (room.isBot) return;
+  roomLifecycle.clearTimer('scoring', roomId);
 
-  const existing = scoringTimers.get(roomId);
-  if (existing) clearTimeout(existing);
+  if (!room.state || room.state.phase !== 'scoring' || room.pausedDueToDisconnect) {
+    return;
+  }
 
-  const timer = setTimeout(async () => {
-    const currentRoom = await roomStore.get(roomId);
-    if (!currentRoom?.state || currentRoom.state.phase !== 'scoring') {
-      scoringTimers.delete(roomId);
-      return;
-    }
+  const expectedToken = getTurnToken(room.state);
 
-    const readyList = currentRoom.state.readyForNextRound ?? [];
-    const allPlayerIds = currentRoom.players.map(p => p.userId);
-    const allReady = allPlayerIds.every(id => readyList.includes(id));
+  // Salas Bot: evitar que queden abiertas eternamente si el humano no presiona "Continuar"
+  if (room.isBot) {
+    roomLifecycle.scheduleTimer('scoring', roomId, BOT_SCORING_TIMEOUT_MS, async () => {
+      await roomLifecycle.withRoomLock(roomId, async () => {
+        const currentRoom = await roomStore.get(roomId);
+        if (!currentRoom?.state || currentRoom.state.phase !== 'scoring') return;
+        if (getTurnToken(currentRoom.state) !== expectedToken) return;
+        console.log(`[BotRoom] Sala ${roomId} cerrada por espera prolongada en fase scoring (${BOT_SCORING_TIMEOUT_MS / 1000}s).`);
+        await closeRoom(roomId, 'bot_scoring_timeout');
+      });
+    });
+    return;
+  }
 
-    if (allReady) {
-      scoringTimers.delete(roomId);
-      return;
-    }
+  // Partidas humano vs humano (PvP)
+  roomLifecycle.scheduleTimer('scoring', roomId, SCORING_TIMEOUT_MS, async () => {
+    await roomLifecycle.withRoomLock(roomId, async () => {
+      const currentRoom = await roomStore.get(roomId);
+      if (!currentRoom?.state || currentRoom.state.phase !== 'scoring') {
+        return;
+      }
+      if (getTurnToken(currentRoom.state) !== expectedToken) {
+        return;
+      }
 
-    // Notificar a todos en la sala quién ya está listo
-    io.to(roomId).emit('scoring_timeout', { readyPlayers: readyList });
-    scoringTimers.delete(roomId);
-    console.log(`[ScoringTimeout] Sala ${roomId}: timeout de 60s en fase scoring. Listos: ${readyList.join(', ')}`);
-  }, SCORING_TIMEOUT_MS);
+      const readyList = currentRoom.state.readyForNextRound ?? [];
+      const allPlayerIds = currentRoom.players.map(p => p.userId);
+      const allReady = allPlayerIds.every(id => readyList.includes(id));
 
-  scoringTimers.set(roomId, timer);
+      if (allReady) {
+        return;
+      }
+
+      // Notificar a todos en la sala quién ya está listo
+      io.to(roomId).emit('scoring_timeout', { readyPlayers: readyList });
+      console.log(`[ScoringTimeout] Sala ${roomId}: timeout de 60s en fase scoring. Listos: ${readyList.join(', ')}`);
+    });
+  });
 }
 
 async function saveMatchResult(roomId: string, room: Room) {
@@ -2493,6 +2727,39 @@ async function checkScheduledEvents() {
 const EVENT_CHECK_INTERVAL = 60 * 1000;
 setInterval(checkScheduledEvents, EVENT_CHECK_INTERVAL);
 checkScheduledEvents();
+
+// Sweeper periódico de salas inactivas / finalizadas en RAM + Redis (cada 5 min)
+setInterval(async () => {
+  const now = Date.now();
+  const candidates: { roomId: string; reason: string }[] = [];
+
+  for (const [roomId, room] of roomStore.getLocalEntries().entries()) {
+    const lastActivity = room.lastActionTime || room.createdAt || 0;
+    const ageMs = now - lastActivity;
+
+    if (room.state?.phase === 'completed' && ageMs > COMPLETED_ROOM_SWEEP_MS) {
+      candidates.push({ roomId, reason: 'completed_room_expired' });
+    } else if (!room.state && !room.isTournament && ageMs > UNSTARTED_ROOM_SWEEP_MS) {
+      candidates.push({ roomId, reason: 'unstarted_room_expired' });
+    } else if (room.isBot && ageMs > BOT_ROOM_IDLE_SWEEP_MS) {
+      candidates.push({ roomId, reason: 'bot_room_idle_expired' });
+    }
+  }
+
+  for (const { roomId, reason } of candidates) {
+    try {
+      await roomLifecycle.withRoomLock(roomId, async () => {
+        await closeRoom(roomId, reason);
+      });
+    } catch (err) {
+      console.error(`[RoomSweeper] Error limpiando sala ${roomId}:`, err);
+    }
+  }
+
+  if (candidates.length > 0) {
+    console.log(`[RoomSweeper] Limpiadas ${candidates.length} salas inactivas/expiradas.`);
+  }
+}, 5 * 60 * 1000);
 
 // --- Public Championship Endpoints ---
 app.get('/api/championship/active', async (req, res) => {

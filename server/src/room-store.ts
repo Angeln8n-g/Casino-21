@@ -7,6 +7,10 @@ const REDIS_URL = (process.env.REDIS_URL && process.env.REDIS_URL.trim() !== '')
 const ROOM_KEY_PREFIX = 'cs21:room:';
 const INVALIDATE_CHANNEL = 'cs21:room-invalidate';
 
+const ROOM_TTL_COMPLETED_SEC = 300;   // 5 minutos para revancha tras finalizar
+const ROOM_TTL_BOT_ACTIVE_SEC = 1800; // 30 minutos para salas contra bot (renovado en cada jugada)
+const ROOM_TTL_PVP_ACTIVE_SEC = 7200; // 2 horas para partidas PvP / torneos (renovado en cada jugada)
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -74,8 +78,12 @@ export interface Room {
   isTournament?: boolean;
   isBot?: boolean;
   botDifficulty?: BotDifficulty;
+  createdAt?: number;
   lastActionTime?: number;
   isResultSaved?: boolean;
+  consecutiveHumanTimeouts?: number;
+  pausedDueToDisconnect?: boolean;
+  disconnectedAt?: number;
 }
 
 interface SerializableRoom {
@@ -89,8 +97,18 @@ interface SerializableRoom {
   isBot?: boolean;
   botDifficulty?: BotDifficulty;
   state: GameState | null;
+  createdAt?: number;
   lastActionTime?: number;
   isResultSaved?: boolean;
+  consecutiveHumanTimeouts?: number;
+  pausedDueToDisconnect?: boolean;
+  disconnectedAt?: number;
+}
+
+function computeRoomTtlSeconds(room: Room): number {
+  if (room.state?.phase === 'completed') return ROOM_TTL_COMPLETED_SEC;
+  if (room.isBot) return ROOM_TTL_BOT_ACTIVE_SEC;
+  return ROOM_TTL_PVP_ACTIVE_SEC;
 }
 
 function roomToSerializable(room: Room): SerializableRoom {
@@ -105,8 +123,12 @@ function roomToSerializable(room: Room): SerializableRoom {
     isBot: room.isBot,
     botDifficulty: room.botDifficulty,
     state: room.state,
+    createdAt: room.createdAt,
     lastActionTime: room.lastActionTime,
     isResultSaved: room.isResultSaved,
+    consecutiveHumanTimeouts: room.consecutiveHumanTimeouts,
+    pausedDueToDisconnect: room.pausedDueToDisconnect,
+    disconnectedAt: room.disconnectedAt,
   };
 }
 
@@ -125,8 +147,12 @@ function serializableToRoom(data: SerializableRoom): Room {
     isTournament: data.isTournament,
     isBot: data.isBot,
     botDifficulty: data.botDifficulty,
+    createdAt: data.createdAt,
     lastActionTime: data.lastActionTime,
     isResultSaved: data.isResultSaved,
+    consecutiveHumanTimeouts: data.consecutiveHumanTimeouts,
+    pausedDueToDisconnect: data.pausedDueToDisconnect,
+    disconnectedAt: data.disconnectedAt,
   };
 }
 
@@ -235,6 +261,9 @@ export class RoomStore {
   }
 
   async set(roomId: string, room: Room): Promise<void> {
+    if (!room.createdAt) {
+      room.createdAt = Date.now();
+    }
     this.cache.set(roomId, room);
 
     if (!this.redis || !this.isRedisReady) return;
@@ -242,7 +271,8 @@ export class RoomStore {
     try {
       const serializable = roomToSerializable(room);
       const key = ROOM_KEY_PREFIX + roomId;
-      await this.redis.set(key, JSON.stringify(serializable));
+      const ttlSeconds = computeRoomTtlSeconds(room);
+      await this.redis.set(key, JSON.stringify(serializable), 'EX', ttlSeconds);
 
       await this.redis.publish(INVALIDATE_CHANNEL, JSON.stringify({
         roomId,
@@ -283,13 +313,33 @@ export class RoomStore {
     return Array.from(this.cache.keys());
   }
 
+  getLocalStats(): { local: number; bots: number; completed: number } {
+    let bots = 0;
+    let completed = 0;
+    for (const room of this.cache.values()) {
+      if (room.isBot) bots++;
+      if (room.state?.phase === 'completed') completed++;
+    }
+    return {
+      local: this.cache.size,
+      bots,
+      completed,
+    };
+  }
+
   async getGlobalRoomCount(): Promise<number> {
     if (!this.redis || !this.isRedisReady) {
       return this.cache.size;
     }
     try {
-      const keys = await this.redis.keys(ROOM_KEY_PREFIX + '*');
-      return keys.length;
+      let cursor = '0';
+      let count = 0;
+      do {
+        const [nextCursor, keys] = await this.redis.scan(cursor, 'MATCH', ROOM_KEY_PREFIX + '*', 'COUNT', 100);
+        cursor = nextCursor;
+        count += keys.length;
+      } while (cursor !== '0');
+      return count;
     } catch {
       return this.cache.size;
     }
